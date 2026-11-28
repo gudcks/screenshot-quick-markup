@@ -59,4 +59,84 @@ struct AnnotationEditingTests {
         let arrow = Annotation.shape(kind: .arrow, start: .zero, end: NSPoint(x: 100, y: 0), color: .red, width: 1)
         #expect(arrow.displayBounds(scale: 0.1, offset: .zero).minY <= -14)
     }
+
+    @Test("Text background style can be toggled without resetting text content")
+    func textBackgroundStyle() {
+        let original = Annotation.text("Label", origin: NSPoint(x: 10, y: 20), color: .white, fontSize: 24, background: true)
+        #expect(original.textBackground == true)
+        let toggled = original.styled(color: .black, width: 4, fontSize: 18, textBackground: false)
+        #expect(toggled.textBackground == false)
+        #expect(toggled.fontSize == 18)
+        #expect(toggled.color == .black)
+    }
+
+    @Test("Shift-constrained resize produces squares and 45-degree arrows")
+    func constrainedResize() {
+        let rect = Annotation.shape(kind: .rectangle, start: NSPoint(x: 20, y: 20), end: NSPoint(x: 60, y: 50), color: .red, width: 2)
+        let square = rect.resized(handle: 2, to: NSPoint(x: 100, y: 70), constrain: true)
+        #expect(square.resizeHandles[2] == NSPoint(x: 100, y: 100))
+
+        let arrow = Annotation.shape(kind: .arrow, start: NSPoint(x: 20, y: 20), end: NSPoint(x: 100, y: 40), color: .red, width: 2)
+        let snapped = arrow.resized(handle: 1, to: NSPoint(x: 120, y: 28), constrain: true)
+        #expect(abs(snapped.resizeHandles[1].y - 20) < 0.01)
+        #expect(snapped.resizeHandles[1].x > 110)
+    }
+
+    @Test("Color matching handles sRGB round-tripping accurately")
+    func colorApproximateEquality() throws {
+        let srgb = try #require(NSColor.systemRed.usingColorSpace(.sRGB))
+        let restored = NSColor(
+            srgbRed: srgb.redComponent,
+            green: srgb.greenComponent,
+            blue: srgb.blueComponent,
+            alpha: srgb.alphaComponent
+        )
+        #expect(NSColor.systemRed.isApproximatelyEqual(to: restored))
+        #expect(!NSColor.systemRed.isApproximatelyEqual(to: .systemBlue))
+    }
+
+    @Test("Tool shortcuts fall back to ANSI key codes under non-Latin IMEs")
+    func koreanIMEFallback() throws {
+        let koreanRect = try #require(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "ㄱ",
+            charactersIgnoringModifiers: "ㄱ",
+            isARepeat: false,
+            keyCode: 15
+        ))
+        #expect(MarkupTool.fromKeyEvent(koreanRect) == .rectangle)
+
+        let koreanCrop = try #require(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "ㅊ",
+            charactersIgnoringModifiers: "ㅊ",
+            isARepeat: false,
+            keyCode: 8
+        ))
+        #expect(MarkupTool.fromKeyEvent(koreanCrop) == .crop)
+
+        let commandModified = try #require(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "ㅊ",
+            charactersIgnoringModifiers: "ㅊ",
+            isARepeat: false,
+            keyCode: 8
+        ))
+        #expect(MarkupTool.fromKeyEvent(commandModified) == nil)
+    }
 }

@@ -60,41 +60,90 @@ final class AnnotationRenderer {
         }
     }
 
-    func renderedPNGData(annotations: [Annotation]) -> Data? {
-        renderedBitmap(annotations: annotations)?.representation(using: .png, properties: [:])
+    var nativePixelSize: NSSize { outputPixelSize }
+
+    func pixelDimensions(for cropRect: NSRect?) -> (width: Int, height: Int) {
+        if let cropRect,
+           let pixelCrop = MarkupGeometry.pixelCropRect(
+               cropRect: cropRect,
+               imageSize: image.size,
+               outputPixelSize: outputPixelSize
+           ) {
+            return (
+                max(1, Int(pixelCrop.width.rounded())),
+                max(1, Int(pixelCrop.height.rounded()))
+            )
+        }
+        return (
+            max(1, Int(outputPixelSize.width.rounded())),
+            max(1, Int(outputPixelSize.height.rounded()))
+        )
     }
 
-    func renderedCGImage(annotations: [Annotation]) -> CGImage? {
-        renderedBitmap(annotations: annotations)?.cgImage
+    func renderedPNGData(annotations: [Annotation], cropRect: NSRect? = nil) -> Data? {
+        renderedBitmap(annotations: annotations, cropRect: cropRect)?
+            .representation(using: .png, properties: [:])
     }
 
-    private func renderedBitmap(annotations: [Annotation]) -> NSBitmapImageRep? {
-        let pixelWidth = max(1, Int(outputPixelSize.width.rounded()))
-        let pixelHeight = max(1, Int(outputPixelSize.height.rounded()))
-        guard image.size.width > 0,
-              image.size.height > 0,
-              let bitmap = NSBitmapImageRep(
-                  bitmapDataPlanes: nil,
-                  pixelsWide: pixelWidth,
-                  pixelsHigh: pixelHeight,
-                  bitsPerSample: 8,
-                  samplesPerPixel: 4,
-                  hasAlpha: true,
-                  isPlanar: false,
-                  colorSpaceName: .deviceRGB,
-                  bitmapFormat: [],
-                  bytesPerRow: 0,
-                  bitsPerPixel: 0
-              ),
-              let bitmapContext = NSGraphicsContext(bitmapImageRep: bitmap)
+    func renderedCGImage(annotations: [Annotation], cropRect: NSRect? = nil) -> CGImage? {
+        renderedBitmap(annotations: annotations, cropRect: cropRect)?.cgImage
+    }
+
+    func renderedCGImageForOCR(annotations: [Annotation], cropRect: NSRect? = nil) -> CGImage? {
+        renderedBitmap(
+            annotations: annotations,
+            cropRect: cropRect,
+            includeRegularAnnotations: false
+        )?.cgImage
+    }
+
+    private func renderedBitmap(
+        annotations: [Annotation],
+        cropRect: NSRect? = nil,
+        includeRegularAnnotations: Bool = true
+    ) -> NSBitmapImageRep? {
+        let fullPixelWidth = max(1, Int(outputPixelSize.width.rounded()))
+        let fullPixelHeight = max(1, Int(outputPixelSize.height.rounded()))
+        guard image.size.width > 0, image.size.height > 0 else { return nil }
+
+        let pixelCrop: CGRect
+        if let cropRect {
+            guard let resolved = MarkupGeometry.pixelCropRect(
+                cropRect: cropRect,
+                imageSize: image.size,
+                outputPixelSize: NSSize(width: fullPixelWidth, height: fullPixelHeight)
+            ) else {
+                return nil
+            }
+            pixelCrop = resolved
+        } else {
+            pixelCrop = CGRect(x: 0, y: 0, width: fullPixelWidth, height: fullPixelHeight)
+        }
+
+        let targetWidth = max(1, Int(pixelCrop.width.rounded()))
+        let targetHeight = max(1, Int(pixelCrop.height.rounded()))
+        guard let bitmap = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: targetWidth,
+            pixelsHigh: targetHeight,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bitmapFormat: [],
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ),
+        let bitmapContext = NSGraphicsContext(bitmapImageRep: bitmap)
         else {
             return nil
         }
 
-        let scaleX = CGFloat(pixelWidth) / image.size.width
-        let scaleY = CGFloat(pixelHeight) / image.size.height
-        // Match AppKit's flipped image drawing to the annotations' top-left origin.
-        bitmapContext.cgContext.translateBy(x: 0, y: CGFloat(pixelHeight))
+        let scaleX = CGFloat(fullPixelWidth) / image.size.width
+        let scaleY = CGFloat(fullPixelHeight) / image.size.height
+        // Match AppKit's flipped image drawing to annotations' top-left origin, shifted for cropRect.
+        bitmapContext.cgContext.translateBy(x: -pixelCrop.minX, y: CGFloat(targetHeight) + pixelCrop.minY)
         bitmapContext.cgContext.scaleBy(x: scaleX, y: -scaleY)
         let context = NSGraphicsContext(cgContext: bitmapContext.cgContext, flipped: true)
         let previousContext = NSGraphicsContext.current
@@ -108,6 +157,9 @@ final class AnnotationRenderer {
         context.imageInterpolation = .high
         image.draw(in: NSRect(origin: .zero, size: image.size))
         for annotation in annotations where !annotation.isRedaction {
+            if !includeRegularAnnotations {
+                guard case .mosaic = annotation else { continue }
+            }
             draw(annotation, scale: 1, transform: { $0 }, showsMosaicBorder: false)
         }
         for annotation in annotations where annotation.isRedaction {
@@ -378,15 +430,21 @@ private func drawArrow(from start: NSPoint, to end: NSPoint, color: NSColor, wid
     color.setStroke()
     color.setFill()
 
-    let path = NSBezierPath()
-    path.move(to: start)
-    path.line(to: end)
-    path.lineWidth = width
-    path.lineCapStyle = .round
-    path.stroke()
-
     let angle = atan2(end.y - start.y, end.x - start.x)
+    let distance = hypot(end.x - start.x, end.y - start.y)
     let headLength = max(width * 4.2, 14)
+    if distance > headLength * 0.72 {
+        let shaftEnd = NSPoint(
+            x: end.x - headLength * 0.72 * cos(angle),
+            y: end.y - headLength * 0.72 * sin(angle)
+        )
+        let path = NSBezierPath()
+        path.move(to: start)
+        path.line(to: shaftEnd)
+        path.lineWidth = width
+        path.lineCapStyle = .round
+        path.stroke()
+    }
     let headAngle = CGFloat.pi / 7
     let p1 = NSPoint(
         x: end.x - headLength * cos(angle - headAngle),

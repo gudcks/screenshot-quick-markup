@@ -5,17 +5,21 @@ enum EditorPreferences {
     private static let colorKey = "editor.lastColor"
     private static let widthKey = "editor.lastWidth"
     private static let fontSizeKey = "editor.lastFontSize"
+    private static let textBackgroundKey = "editor.textBackground"
+    private static let restoreSessionsKey = "editor.restoreSessions"
 
     static var tool: MarkupTool {
         get {
             guard let rawValue = UserDefaults.standard.string(forKey: toolKey),
-                  let tool = MarkupTool(rawValue: rawValue)
+                  let tool = MarkupTool(rawValue: rawValue),
+                  tool != .crop
             else {
                 return .pen
             }
             return tool
         }
         set {
+            guard newValue != .crop else { return }
             UserDefaults.standard.set(newValue.rawValue, forKey: toolKey)
         }
     }
@@ -28,14 +32,14 @@ enum EditorPreferences {
                 return .systemRed
             }
             return NSColor(
-                calibratedRed: CGFloat(components[0]),
+                srgbRed: CGFloat(components[0]),
                 green: CGFloat(components[1]),
                 blue: CGFloat(components[2]),
                 alpha: CGFloat(components[3])
             )
         }
         set {
-            guard let color = newValue.usingColorSpace(.deviceRGB) else { return }
+            guard let color = newValue.usingColorSpace(.sRGB) else { return }
             UserDefaults.standard.set(
                 [
                     Double(color.redComponent),
@@ -68,5 +72,37 @@ enum EditorPreferences {
         set {
             UserDefaults.standard.set(Double(min(96, max(12, newValue))), forKey: fontSizeKey)
         }
+    }
+
+    static var textBackground: Bool {
+        get {
+            UserDefaults.standard.object(forKey: textBackgroundKey) as? Bool ?? true
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: textBackgroundKey)
+        }
+    }
+
+    static var restoreSessions: Bool {
+        get {
+            UserDefaults.standard.bool(forKey: restoreSessionsKey)
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: restoreSessionsKey)
+        }
+    }
+}
+
+extension NSColor {
+    func isApproximatelyEqual(to other: NSColor, tolerance: CGFloat = 0.02) -> Bool {
+        guard let lhs = usingColorSpace(.sRGB),
+              let rhs = other.usingColorSpace(.sRGB)
+        else {
+            return isEqual(other)
+        }
+        return abs(lhs.redComponent - rhs.redComponent) <= tolerance
+            && abs(lhs.greenComponent - rhs.greenComponent) <= tolerance
+            && abs(lhs.blueComponent - rhs.blueComponent) <= tolerance
+            && abs(lhs.alphaComponent - rhs.alphaComponent) <= tolerance
     }
 }

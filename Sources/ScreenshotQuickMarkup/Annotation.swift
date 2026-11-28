@@ -171,7 +171,12 @@ extension Annotation {
         return nil
     }
 
-    func styled(color: NSColor, width: CGFloat, fontSize: CGFloat) -> Annotation {
+    var textBackground: Bool? {
+        if case let .text(_, _, _, _, background) = self { return background }
+        return nil
+    }
+
+    func styled(color: NSColor, width: CGFloat, fontSize: CGFloat, textBackground: Bool? = nil) -> Annotation {
         switch self {
         case let .stroke(points, _, _, alpha):
             return .stroke(points: points, color: color, width: width * (alpha < 1 ? 2.8 : 1), alpha: alpha)
@@ -181,7 +186,13 @@ extension Annotation {
         case let .marker(number, center, _): return .marker(number: number, center: center, color: color)
         case let .checkmark(center, _): return .checkmark(center: center, color: color)
         case let .text(text, origin, _, _, background):
-            return .text(text, origin: origin, color: color, fontSize: fontSize, background: background)
+            return .text(
+                text,
+                origin: origin,
+                color: color,
+                fontSize: fontSize,
+                background: textBackground ?? background
+            )
         case .redaction: return self
         }
     }
@@ -199,19 +210,27 @@ extension Annotation {
 
     var canResize: Bool { !resizeHandles.isEmpty }
 
-    func resized(handle: Int, to point: NSPoint) -> Annotation {
+    func resized(handle: Int, to point: NSPoint, constrain: Bool = false) -> Annotation {
         let handles = resizeHandles
         guard handles.indices.contains(handle) else { return self }
         if case let .shape(.arrow, start, end, color, width) = self {
-            let newStart = handle == 0 ? point : start
-            let newEnd = handle == 1 ? point : end
+            let targetPoint: NSPoint
+            if constrain {
+                let anchor = handle == 0 ? end : start
+                targetPoint = MarkupGeometry.snappedArrowEnd(from: anchor, to: point)
+            } else {
+                targetPoint = point
+            }
+            let newStart = handle == 0 ? targetPoint : start
+            let newEnd = handle == 1 ? targetPoint : end
             guard hypot(newEnd.x - newStart.x, newEnd.y - newStart.y) >= 4 else { return self }
             return .shape(kind: .arrow, start: newStart, end: newEnd, color: color, width: width)
         }
         let anchor = handles[(handle + 2) % 4]
+        let targetPoint = constrain ? MarkupGeometry.constrainedShapeEnd(from: anchor, to: point) : point
         let corner = NSPoint(
-            x: (handle == 0 || handle == 3) ? min(point.x, anchor.x - 4) : max(point.x, anchor.x + 4),
-            y: (handle == 0 || handle == 1) ? min(point.y, anchor.y - 4) : max(point.y, anchor.y + 4)
+            x: (handle == 0 || handle == 3) ? min(targetPoint.x, anchor.x - 4) : max(targetPoint.x, anchor.x + 4),
+            y: (handle == 0 || handle == 1) ? min(targetPoint.y, anchor.y - 4) : max(targetPoint.y, anchor.y + 4)
         )
         let rect = MarkupGeometry.normalizedRect(from: anchor, to: corner)
         let start = rect.origin

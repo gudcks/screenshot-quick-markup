@@ -5,12 +5,11 @@ Fast macOS screenshot markup tool for `Option+Shift+S`.
 Workflow:
 
 1. Press `Option+Shift+S`
-2. Drag an area, or press `Return` for the full display under the pointer
-3. Mark up the image
-4. Click `Copy & Close`, or use `Cmd+C` to copy without closing
+2. Drag an area, press `Space` to switch to window selection, or press `Return` for the full display under the pointer
+3. Mark up or crop the image
+4. Click `Copy & Close` (`Cmd+Return`), `Copy Text (OCR)` (`Cmd+Shift+T`), or use `Cmd+C` to copy without closing
 
-You can also choose `Mark Up Clipboard Image` from the menu bar item to edit an
-image that is already on the clipboard.
+You can also choose `Capture Window`, `Delayed Capture` (`3s` or `5s` for area/window), or `Mark Up Clipboard Image` from the menu bar item, and optionally toggle `Restore Open Sessions on Launch`.
 
 Choose `Open Image…` (`Cmd+O`) or drop a local image onto the canvas to open it
 in a new editor. The editor has a tool rail, a contextual inspector, and a
@@ -32,23 +31,28 @@ MARKUP_BUILD_DIR="$(swift build -c release --show-bin-path)"
 
 ## Editor Controls
 
-- Tools: select, pen, highlighter, arrow, rectangle, ellipse, blur/mosaic, opaque redaction, numbered marker, check, text
-- Select supports click-to-select, drag-to-move, arrow-key nudging, and `Delete`
-- Change a selected annotation's color, stroke width, or text size in the inspector
+- Tools: select, crop, pen, highlighter, arrow, rectangle, ellipse, blur/mosaic, opaque redaction, numbered marker, check, text
+- Crop (`C`): drag handles or draw a new frame, press `Return` or click `Apply Crop` to apply nondestructively, or `Reset Crop` to restore the full image (supports undo/redo)
+- Select supports click-to-select, drag-to-move, arrow-key nudging (`Shift` for 10pt), `Cmd+D` to duplicate, and `Delete`
+- Hold `Shift` while drawing or resizing rectangles/ellipses for squares/circles, or arrows for 45° angle snapping
+- Change a selected annotation's color, stroke width, text size, or text background pill in the inspector (slider drags coalesce into one undo step)
 - Drag selection handles to resize shapes, blur areas, and redactions
 - Double-click existing text, or choose `Edit Text`, to edit it; `Escape` cancels
-- Editing, resizing, and text changes support undo/redo
-- Color swatches and custom color picker are available in the toolbar
+- Editing, resizing, cropping, duplicating, and text changes support undo/redo
+- Color swatches and custom color picker are available in the inspector
 - Double-click the image to add text quickly
-- Tool shortcuts: `V` select, `P` pen, `H` highlighter, `A` arrow, `R` rectangle, `O` ellipse, `B` blur, `X` redact, `N` marker, `K` check, `T` text
+- Tool shortcuts (work under English and Korean/non-Latin IMEs): `V` select, `C` crop, `P` pen, `H` highlighter, `A` arrow, `R` rectangle, `O` ellipse, `B` blur, `X` redact, `N` marker, `K` check, `T` text
+- Zoom controls: trackpad pinch-to-zoom, `Cmd++`/`=` zoom in, `Cmd+-` zoom out, `Cmd+0` actual size (`1:1`), `Cmd+9` fit to window
 - `Cmd+Z`: undo
 - `Cmd+Shift+Z`: redo
 - `Cmd+C`: copy edited image to clipboard
+- `Cmd+Shift+T`: copy recognized on-device text (OCR) to clipboard (respecting redactions/blurs)
 - `Cmd+S`: save edited PNG
+- `Cmd+Return`: copy edited image and close the window
 - `Cmd+W`: close the current capture tab/window without changing the clipboard
-- Toolbar `Undo`, `Redo`, `Delete`, `Copy`, `Save`, and `Copy & Close` buttons are available
+- Toolbar `Undo`, `Redo`, `OCR`, `Delete`, `Copy`, `Save`, and `Copy & Close` buttons are available
 - Closing the window normally discards the editor session without replacing the clipboard
-- PNG export preserves the captured image's native pixel dimensions
+- PNG export preserves the captured/cropped image's native pixel dimensions
 - PNG encoding runs off the main thread. Editing pauses during export; unchanged exports are reused
 - Redact paints opaque black over the final image, above other annotations; use it instead of blur for complete coverage
 
@@ -58,17 +62,18 @@ MARKUP_BUILD_DIR="$(swift build -c release --show-bin-path)"
 swift test
 ```
 
-Tests cover core geometry, rendering, editing/undo, native text commands,
-image import, redaction, and cache limits. See [PERFORMANCE.md](PERFORMANCE.md)
+Tests cover core geometry, rendering, cropping, editing/undo, native text commands,
+on-device OCR, session persistence, layout ambiguity, image import, redaction, and cache limits. See [PERFORMANCE.md](PERFORMANCE.md)
 for scoped measurements and [IMPROVEMENT_PLAN.md](IMPROVEMENT_PLAN.md) for the
 delivery scope and follow-up work.
 
 ## Source Layout
 
-- `main.swift` handles process startup; `ScreenshotQuickMarkupApp` owns the app lifecycle.
-- `ScreenCapture` and `CaptureOverlay` handle capture and area selection.
-- Editor window/view controllers manage window actions and toolbar controls.
-- `MarkupCanvasView` owns editing interactions and history; `AnnotationRenderer` owns drawing, PNG export, and the mosaic cache.
+- `main.swift` handles process startup; `ScreenshotQuickMarkupApp` owns the app lifecycle and delayed/window capture orchestration.
+- `ScreenCapture` and `CaptureOverlay` handle ScreenCaptureKit display/window capture and area/window selection.
+- Editor window/view controllers manage window actions, shortcuts, OCR, and toolbar/inspector controls.
+- `MarkupCanvasView` owns editing interactions, crop coordinate remapping, and history; `AnnotationRenderer` owns drawing, cropped/OCR rendering, PNG export, and the mosaic cache.
+- `TextRecognizer` and `SessionStore` handle Vision text recognition and opt-in session storage.
 - `Annotation`, `MarkupTool`, and `EditorPreferences` hold annotation data, tool metadata, and persisted settings.
 - `ScreenshotQuickMarkupCore` contains UI-independent geometry.
 

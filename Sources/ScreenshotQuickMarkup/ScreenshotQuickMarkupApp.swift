@@ -12,9 +12,14 @@ private let hotKeySignature = OSType(
 @MainActor
 final class ScreenshotQuickMarkupApp: NSObject, NSApplicationDelegate, @unchecked Sendable {
     private let statusMenu = StatusMenu()
+    private let countdownHUD = CaptureCountdownHUD()
     private var hotKeyRef: EventHotKeyRef?
     private var captureOverlay: CaptureOverlayWindowController?
+    private var delayedCaptureTask: Task<Void, Never>?
+    private var isCapturing = false
+    private var isTerminating = false
     private var editorWindows: [ImageEditorWindowController] = []
+    private var pendingSaveTasks: [UUID: Task<Void, Never>] = [:]
 
     func run() {
         NSApplication.shared.delegate = self
@@ -22,15 +27,31 @@ final class ScreenshotQuickMarkupApp: NSObject, NSApplicationDelegate, @unchecke
         NSWindow.allowsAutomaticWindowTabbing = true
 
         statusMenu.configure(
-            capture: { [weak self] in self?.beginCapture() },
+            captureArea: { [weak self] in self?.beginCapture(mode: .area) },
+            captureWindow: { [weak self] in self?.beginCapture(mode: .window) },
+            delayedCapture: { [weak self] seconds, mode in
+                self?.beginDelayedCapture(seconds: seconds, mode: mode)
+            },
+            cancelDelayedCapture: { [weak self] in self?.cancelDelayedCapture() },
             editClipboard: { [weak self] in self?.openClipboardEditor() },
             openImage: { [weak self] in self?.openImage() },
-            quit: { NSApplication.shared.terminate(nil) }
+            toggleRestoreSessions: { [weak self] in
+                self?.toggleRestoreSessions() ?? false
+            },
+            quit: { [weak self] in
+                self?.prepareForTermination()
+                NSApplication.shared.terminate(nil)
+            }
         )
         registerHotKey()
+        restoreSavedSessionsIfEnabled()
 
         log("ScreenshotQuickMarkup is running. Press Option+Shift+S.")
         NSApplication.shared.run()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        prepareForTermination()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -80,7 +101,7 @@ final class ScreenshotQuickMarkupApp: NSObject, NSApplicationDelegate, @unchecke
                     .fromOpaque(userData)
                     .takeUnretainedValue()
                 Task { @MainActor in
-                    app.beginCapture()
+                    app.beginCapture(mode: .area)
                 }
                 return noErr
             },
@@ -91,8 +112,10 @@ final class ScreenshotQuickMarkupApp: NSObject, NSApplicationDelegate, @unchecke
         )
 
         guard handlerStatus == noErr else {
-            fputs("Failed to install hotkey handler: \(handlerStatus)\n", stderr)
-            exit(1)
+            let message = "Failed to install hotkey handler: \(handlerStatus)"
+            fputs("\(message)\n", stderr)
+            statusMenu.setHotKeyWarning("Hotkey ⌥⇧S unavailable")
+            return
         }
 
         let hotKeyID = EventHotKeyID(signature: hotKeySignature, id: 1)
@@ -106,38 +129,100 @@ final class ScreenshotQuickMarkupApp: NSObject, NSApplicationDelegate, @unchecke
         )
 
         guard hotKeyStatus == noErr else {
-            fputs("Failed to register Option+Shift+S: \(hotKeyStatus)\n", stderr)
-            exit(1)
+            let message = "Failed to register Option+Shift+S: \(hotKeyStatus)"
+            fputs("\(message)\n", stderr)
+            statusMenu.setHotKeyWarning("Hotkey ⌥⇧S in use by another app")
+            return
+        }
+        statusMenu.setHotKeyWarning(nil)
+    }
+
+    private func beginDelayedCapture(seconds: Int, mode: CaptureMode) {
+        guard !isCapturing, captureOverlay == nil else { return }
+        guard ensureCaptureAccess() else { return }
+
+        cancelDelayedCapture()
+        let clampedSeconds = max(1, seconds)
+        statusMenu.setCountdown(clampedSeconds)
+        countdownHUD.show(
+            mode: mode,
+            seconds: clampedSeconds,
+            on: ScreenCapture.screenUnderMouse(),
+            onCancel: { [weak self] in
+                self?.cancelDelayedCapture()
+            }
+        )
+
+        delayedCaptureTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.delayedCaptureTask = nil
+                self.statusMenu.setCountdown(nil)
+                self.countdownHUD.hide()
+            }
+
+            for remaining in stride(from: clampedSeconds, through: 1, by: -1) {
+                if Task.isCancelled { return }
+                self.statusMenu.setCountdown(remaining)
+                self.countdownHUD.update(remaining: remaining, mode: mode)
+                try? await Task.sleep(for: .seconds(1))
+                if Task.isCancelled { return }
+            }
+
+            self.statusMenu.setCountdown(nil)
+            self.countdownHUD.hide()
+            try? await Task.sleep(for: .milliseconds(80))
+            guard !Task.isCancelled else { return }
+            self.beginCapture(mode: mode)
         }
     }
 
-    private func beginCapture() {
-        log("Capture requested.")
-        guard captureOverlay == nil else { return }
+    private func cancelDelayedCapture() {
+        delayedCaptureTask?.cancel()
+        delayedCaptureTask = nil
+        statusMenu.setCountdown(nil)
+        countdownHUD.hide()
+    }
+
+    private func beginCapture(mode: CaptureMode = .area) {
+        log("Capture requested (\(mode == .window ? "window" : "area")).")
+        guard !isCapturing, captureOverlay == nil else { return }
+        cancelDelayedCapture()
+        guard ensureCaptureAccess() else { return }
+
+        isCapturing = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.isCapturing = false }
+
+            guard let screenshot = await ScreenCapture.captureDisplayUnderMouse() else {
+                log("Capture failed before overlay.")
+                self.showCapturePermissionAlert()
+                return
+            }
+
+            let overlay = CaptureOverlayWindowController(screenshot: screenshot, initialMode: mode)
+            overlay.onCancel = { [weak self] in
+                self?.captureOverlay = nil
+            }
+            overlay.onCapture = { [weak self] image in
+                log("Capture completed. Opening editor for \(Int(image.size.width))x\(Int(image.size.height)).")
+                self?.captureOverlay = nil
+                self?.openEditor(image: image)
+            }
+            self.captureOverlay = overlay
+            overlay.show()
+        }
+    }
+
+    private func ensureCaptureAccess() -> Bool {
         guard ScreenCapture.hasScreenCaptureAccess() else {
             log("Screen Recording permission is missing.")
             ScreenCapture.requestScreenCaptureAccess()
             showCapturePermissionAlert()
-            return
+            return false
         }
-
-        guard let screenshot = ScreenCapture.captureMainDisplay() else {
-            log("Capture failed before overlay.")
-            showCapturePermissionAlert()
-            return
-        }
-
-        let overlay = CaptureOverlayWindowController(screenshot: screenshot)
-        overlay.onCancel = { [weak self] in
-            self?.captureOverlay = nil
-        }
-        overlay.onCapture = { [weak self] image in
-            log("Capture completed. Opening editor for \(Int(image.size.width))x\(Int(image.size.height)).")
-            self?.captureOverlay = nil
-            self?.openEditor(image: image)
-        }
-        captureOverlay = overlay
-        overlay.show()
+        return true
     }
 
     private func openClipboardEditor() {
@@ -162,14 +247,32 @@ final class ScreenshotQuickMarkupApp: NSObject, NSApplicationDelegate, @unchecke
         openEditor(image: image)
     }
 
-    private func openEditor(image: NSImage) {
-        let editor = ImageEditorWindowController(image: image)
+    private func openEditor(
+        image: NSImage,
+        sessionID: UUID = UUID(),
+        initialAnnotations: [Annotation] = [],
+        initialCropRect: NSRect? = nil,
+        persistImmediately: Bool = true
+    ) {
+        let editor = ImageEditorWindowController(
+            image: image,
+            sessionID: sessionID,
+            initialAnnotations: initialAnnotations,
+            initialCropRect: initialCropRect
+        )
         editor.onOpenImage = { [weak self] image in
             self?.openEditor(image: image)
+        }
+        editor.onDocumentChanged = { [weak self] id, image, annotations, cropRect in
+            self?.scheduleSessionSave(id: id, image: image, annotations: annotations, cropRect: cropRect)
         }
         editor.onClose = { [weak self, weak editor] in
             guard let self, let editor else { return }
             self.editorWindows.removeAll { $0 === editor }
+            self.pendingSaveTasks.removeValue(forKey: editor.sessionID)?.cancel()
+            if !self.isTerminating {
+                SessionStore.shared.removeSession(id: editor.sessionID)
+            }
             self.updateActivationPolicyForEditors()
         }
         let lastTabbedWindow = newestVisibleEditorWindow()
@@ -185,7 +288,100 @@ final class ScreenshotQuickMarkupApp: NSObject, NSApplicationDelegate, @unchecke
         }
         editor.focusCanvas()
 
+        if persistImmediately, EditorPreferences.restoreSessions {
+            SessionStore.shared.saveSession(
+                id: editor.sessionID,
+                image: editor.image,
+                annotations: editor.currentAnnotations,
+                cropRect: editor.currentCropRect
+            )
+        }
+
         log("Editor window shown. Open editors: \(editorWindows.count).")
+    }
+
+    private func toggleRestoreSessions() -> Bool {
+        let updated = !EditorPreferences.restoreSessions
+        EditorPreferences.restoreSessions = updated
+        if updated {
+            saveAllOpenSessions()
+        } else {
+            cancelAllPendingSaves()
+            SessionStore.shared.removeAllSessions()
+        }
+        return updated
+    }
+
+    private func restoreSavedSessionsIfEnabled() {
+        guard EditorPreferences.restoreSessions else { return }
+        let restored = SessionStore.shared.loadSessions()
+        guard !restored.isEmpty else { return }
+        log("Restoring \(restored.count) saved editor session(s).")
+        for session in restored {
+            openEditor(
+                image: session.image,
+                sessionID: session.id,
+                initialAnnotations: session.annotations,
+                initialCropRect: session.cropRect,
+                persistImmediately: false
+            )
+        }
+    }
+
+    private func scheduleSessionSave(
+        id: UUID,
+        image: NSImage,
+        annotations: [Annotation],
+        cropRect: NSRect?
+    ) {
+        guard EditorPreferences.restoreSessions, !isTerminating else { return }
+        pendingSaveTasks.removeValue(forKey: id)?.cancel()
+        pendingSaveTasks[id] = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled,
+                  let self,
+                  !self.isTerminating,
+                  EditorPreferences.restoreSessions
+            else {
+                return
+            }
+            self.pendingSaveTasks.removeValue(forKey: id)
+            SessionStore.shared.saveSession(
+                id: id,
+                image: image,
+                annotations: annotations,
+                cropRect: cropRect
+            )
+        }
+    }
+
+    private func saveAllOpenSessions() {
+        guard EditorPreferences.restoreSessions else { return }
+        for editor in editorWindows {
+            SessionStore.shared.saveSession(
+                id: editor.sessionID,
+                image: editor.image,
+                annotations: editor.currentAnnotations,
+                cropRect: editor.currentCropRect
+            )
+        }
+    }
+
+    private func cancelAllPendingSaves() {
+        for task in pendingSaveTasks.values {
+            task.cancel()
+        }
+        pendingSaveTasks.removeAll()
+    }
+
+    private func prepareForTermination() {
+        guard !isTerminating else { return }
+        isTerminating = true
+        cancelDelayedCapture()
+        cancelAllPendingSaves()
+        if EditorPreferences.restoreSessions {
+            saveAllOpenSessions()
+        }
     }
 
     private func updateActivationPolicyForEditors() {

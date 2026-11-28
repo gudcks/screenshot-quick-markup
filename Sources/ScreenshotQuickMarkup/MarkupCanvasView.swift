@@ -6,12 +6,20 @@ private enum ZoomMode {
     case fixed(CGFloat)
 }
 
+private struct CanvasSnapshot: Equatable {
+    var annotations: [Annotation]
+    var cropRect: NSRect?
+}
+
 final class MarkupCanvasView: NSView, NSTextFieldDelegate {
     var onHistoryChanged: ((Bool, Bool) -> Void)?
     var onSelectionChanged: ((Bool) -> Void)?
     var onToolShortcut: ((MarkupTool) -> Void)?
     var onZoomChanged: ((Int) -> Void)?
     var onImageDropped: ((NSImage) -> Void)?
+    var onCropChanged: ((NSRect?) -> Void)?
+    var onDocumentChanged: (() -> Void)?
+
     var isEditingEnabled = true {
         didSet { if !isEditingEnabled { settleEditing() } }
     }
@@ -19,6 +27,11 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
     var selectedAnnotation: Annotation? {
         guard let index = selectedAnnotationIndex, annotations.indices.contains(index) else { return nil }
         return annotations[index]
+    }
+    var currentAnnotations: [Annotation] { annotations }
+    var currentCropRect: NSRect? { cropRect }
+    var effectivePixelDimensions: (width: Int, height: Int) {
+        renderer.pixelDimensions(for: cropRect)
     }
     var zoomPercentage: Int { Int((previewScale * 100).rounded()) }
     private(set) var lastDrawnAnnotationCount = 0
@@ -29,12 +42,22 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
             guard isEditingEnabled else { tool = oldValue; return }
             guard tool != oldValue else { return }
             if selectionDragOriginalState != nil { cancelSelectionGesture() }
+            settleStyleDrag()
             cancelInProgressAnnotation()
             if tool != .text {
                 commitActiveText()
             }
             if tool != .select {
                 setSelectedAnnotation(nil)
+            }
+            if oldValue != .crop && tool == .crop {
+                previousNonCropTool = oldValue
+                draftCropRect = cropRect ?? fullImageSourceRect
+                applyCanvasSize()
+            } else if oldValue == .crop && tool != .crop {
+                clearCropDragState()
+                draftCropRect = nil
+                applyCanvasSize()
             }
             window?.invalidateCursorRects(for: self)
             needsDisplay = true
@@ -43,10 +66,19 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
     var currentColor: NSColor = .systemRed
     var currentWidth: CGFloat = 4
     var currentFontSize: CGFloat = 28
+    var currentTextBackground: Bool = true
 
     private var annotations: [Annotation] = []
-    private var undoStack: [[Annotation]] = []
-    private var redoStack: [[Annotation]] = []
+    private(set) var cropRect: NSRect?
+    private var draftCropRect: NSRect?
+    private var previousNonCropTool: MarkupTool = .pen
+    private var cropDragStart: NSPoint?
+    private var cropDragOriginalRect: NSRect?
+    private var cropResizeHandle: Int?
+    private var cropIsMoving = false
+
+    private var undoStack: [CanvasSnapshot] = []
+    private var redoStack: [CanvasSnapshot] = []
     private var currentStrokePoints: [NSPoint] = []
     private var currentShapeStart: NSPoint?
     private var currentShapeEnd: NSPoint?
@@ -56,10 +88,12 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
     private var activeTextOriginal: Annotation?
     private var activeTextColor: NSColor = .systemRed
     private var activeTextFontSize: CGFloat = 28
+    private var activeTextBackground: Bool = true
     private var selectedAnnotationIndex: Int?
     private var selectionDragStart: NSPoint?
     private var selectionDragOriginalAnnotation: Annotation?
-    private var selectionDragOriginalState: [Annotation]?
+    private var selectionDragOriginalState: CanvasSnapshot?
+    private var styleDragOriginalState: CanvasSnapshot?
     private var selectionDidMove = false
     private var selectionResizeHandle: Int?
     private var previewScale: CGFloat = 1
@@ -72,10 +106,16 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
 
     override var isFlipped: Bool { true }
 
-    init(image: NSImage) {
+    init(
+        image: NSImage,
+        initialAnnotations: [Annotation] = [],
+        initialCropRect: NSRect? = nil
+    ) {
         self.image = image
+        self.annotations = initialAnnotations
         renderer = AnnotationRenderer(image: image)
         super.init(frame: NSRect(origin: .zero, size: image.size))
+        self.cropRect = normalizedCropRect(initialCropRect)
         wantsLayer = true
         layer?.backgroundColor = NSColor.underPageBackgroundColor.cgColor
         registerForDraggedTypes([.fileURL, .png, .tiff])
@@ -95,6 +135,7 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
     override func resetCursorRects() {
         let cursor: NSCursor = switch tool {
         case .select: .openHand
+        case .crop: .crosshair
         case .text: .iBeam
         default: .crosshair
         }
@@ -130,6 +171,11 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
         applyCanvasSize()
     }
 
+    override func magnify(with event: NSEvent) {
+        let factor = max(0.5, min(2.0, 1 + event.magnification))
+        setZoomScale(previewScale * factor)
+    }
+
     private func setZoomScale(_ scale: CGFloat) {
         settleEditing()
         zoomMode = .fixed(min(6, max(0.1, scale)))
@@ -137,20 +183,21 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
     }
 
     private func applyCanvasSize() {
-        let imageSize = image.size
+        let visibleSize = visibleSourceRect.size
         switch zoomMode {
         case .fit:
-            previewScale = MarkupGeometry.previewScale(for: imageSize, viewportSize: lastContainerSize)
+            previewScale = MarkupGeometry.previewScale(for: visibleSize, viewportSize: lastContainerSize)
         case let .fixed(scale):
             previewScale = scale
         }
         let size = NSSize(
-            width: max(imageSize.width * previewScale + 80, lastContainerSize.width),
-            height: max(imageSize.height * previewScale + 80, lastContainerSize.height)
+            width: max(visibleSize.width * previewScale + 80, lastContainerSize.width),
+            height: max(visibleSize.height * previewScale + 80, lastContainerSize.height)
         )
         setFrameSize(size)
         annotationBoundsCache.removeAll(keepingCapacity: true)
         onZoomChanged?(zoomPercentage)
+        window?.invalidateCursorRects(for: self)
         needsDisplay = true
     }
 
@@ -168,10 +215,18 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
         dirtyRect.fill()
 
         let rect = imageRect
-        image.draw(in: rect)
+        let fullImageRect = NSRect(
+            origin: annotationDisplayOffset,
+            size: NSSize(
+                width: image.size.width * displayScale,
+                height: image.size.height * displayScale
+            )
+        )
 
         NSGraphicsContext.saveGraphicsState()
         NSBezierPath(rect: rect).addClip()
+        image.draw(in: fullImageRect)
+
         let transform = imageTransform
         lastDrawnAnnotationCount = 0
         for index in annotations.indices where !annotations[index].isRedaction {
@@ -183,7 +238,12 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
             drawAnnotation(at: index, dirtyRect: dirtyRect, transform: transform)
         }
         NSGraphicsContext.restoreGraphicsState()
-        drawSelectionOverlay(transform: transform)
+
+        if tool == .crop {
+            drawCropOverlay(transform: transform)
+        } else {
+            drawSelectionOverlay(transform: transform)
+        }
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -191,6 +251,12 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
         commitActiveText()
         window?.makeFirstResponder(self)
         let viewPoint = convert(event.locationInWindow, from: nil)
+
+        if tool == .crop {
+            beginCropInteraction(at: viewPoint)
+            return
+        }
+
         if tool == .select, let selected = selectedAnnotation,
            let handle = selected.resizeHandles.firstIndex(where: {
                let center = imageTransform($0)
@@ -233,7 +299,7 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
             append(.marker(number: nextMarkerNumber(), center: point, color: currentColor))
         case .check:
             append(.checkmark(center: point, color: currentColor))
-        case .select, .text:
+        case .select, .crop, .text:
             break
         }
     }
@@ -241,13 +307,22 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
     override func mouseDragged(with event: NSEvent) {
         guard isEditingEnabled else { return }
         let viewPoint = convert(event.locationInWindow, from: nil)
-        if tool == .select, selectionResizeHandle != nil {
-            resizeSelection(to: viewPoint)
+        let constrain = event.modifierFlags.contains(.shift)
+
+        if tool == .crop {
+            dragCrop(to: clampedImagePoint(from: viewPoint))
             return
         }
-        guard let point = imagePoint(from: viewPoint) else { return }
+
+        if tool == .select, selectionResizeHandle != nil {
+            resizeSelection(to: viewPoint, constrain: constrain)
+            return
+        }
+
+        let point = clampedImagePoint(from: viewPoint)
         switch tool {
         case .pen, .highlighter:
+            guard !currentStrokePoints.isEmpty else { return }
             let minimumDistance = max(0.75, currentWidth * 0.15)
             if let last = currentStrokePoints.last,
                hypot(point.x - last.x, point.y - last.y) < minimumDistance {
@@ -260,19 +335,43 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
                 .insetBy(dx: -width - 3, dy: -width - 3)
             setNeedsDisplay(changed)
         case .arrow, .rectangle, .ellipse, .mosaic, .redaction:
+            guard let start = currentShapeStart else { return }
             let previous = inProgressAnnotation
-            currentShapeEnd = point
+            let targetPoint: NSPoint
+            if constrain {
+                switch tool {
+                case .arrow:
+                    targetPoint = MarkupGeometry.clampedPoint(
+                        MarkupGeometry.snappedArrowEnd(from: start, to: point),
+                        in: visibleSourceRect
+                    )
+                case .rectangle, .ellipse:
+                    targetPoint = MarkupGeometry.clampedPoint(
+                        MarkupGeometry.constrainedShapeEnd(from: start, to: point),
+                        in: visibleSourceRect
+                    )
+                default:
+                    targetPoint = point
+                }
+            } else {
+                targetPoint = point
+            }
+            currentShapeEnd = targetPoint
             invalidate(previous)
             invalidate(inProgressAnnotation)
         case .select:
             moveSelection(to: point)
-        case .marker, .check, .text:
+        case .crop, .marker, .check, .text:
             break
         }
     }
 
     override func mouseUp(with event: NSEvent) {
         guard isEditingEnabled else { return }
+        if tool == .crop {
+            finishCropDrag()
+            return
+        }
         if tool == .select {
             finishSelectionMove()
             return
@@ -308,7 +407,7 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
             guard let start = currentShapeStart, let end = currentShapeEnd,
                   abs(end.x - start.x) >= 4, abs(end.y - start.y) >= 4 else { return }
             append(.redaction(start: start, end: end))
-        case .select, .marker, .check, .text:
+        case .select, .crop, .marker, .check, .text:
             break
         }
     }
@@ -317,12 +416,19 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
         guard isEditingEnabled else { return }
         let keyCode = Int(event.keyCode)
         switch keyCode {
+        case 36, 76:
+            if tool == .crop {
+                applyCrop()
+                return
+            }
         case 51, 117:
             deleteSelectedAnnotation()
             return
         case 53:
             if activeTextField != nil {
                 cancelActiveText()
+            } else if tool == .crop {
+                cancelCrop()
             } else if selectionDragOriginalState != nil {
                 cancelSelectionGesture()
             } else if selectedAnnotationIndex != nil {
@@ -346,10 +452,7 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
             break
         }
 
-        let disallowedModifiers: NSEvent.ModifierFlags = [.command, .control, .option]
-        if event.modifierFlags.intersection(disallowedModifiers).isEmpty,
-           let character = event.charactersIgnoringModifiers?.uppercased(),
-           let shortcutTool = MarkupTool.allCases.first(where: { $0.shortcut == character }) {
+        if let shortcutTool = MarkupTool.fromKeyEvent(event) {
             onToolShortcut?(shortcutTool)
             return
         }
@@ -361,12 +464,22 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
         guard isEditingEnabled else { return }
         settleEditing()
         guard let previous = undoStack.popLast() else { return }
-        redoStack.append(annotations)
-        annotations = previous
+        let oldCropRect = cropRect
+        redoStack.append(currentSnapshot)
+        annotations = previous.annotations
+        cropRect = previous.cropRect
         contentDidChange()
         annotationBoundsCache.removeAll(keepingCapacity: true)
         setSelectedAnnotation(nil)
+        if cropRect != oldCropRect {
+            if tool == .crop {
+                draftCropRect = cropRect ?? fullImageSourceRect
+            }
+            onCropChanged?(cropRect)
+            applyCanvasSize()
+        }
         notifyHistoryChanged()
+        onDocumentChanged?()
         needsDisplay = true
     }
 
@@ -374,12 +487,22 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
         guard isEditingEnabled else { return }
         settleEditing()
         guard let next = redoStack.popLast() else { return }
-        undoStack.append(annotations)
-        annotations = next
+        let oldCropRect = cropRect
+        undoStack.append(currentSnapshot)
+        annotations = next.annotations
+        cropRect = next.cropRect
         contentDidChange()
         annotationBoundsCache.removeAll(keepingCapacity: true)
         setSelectedAnnotation(nil)
+        if cropRect != oldCropRect {
+            if tool == .crop {
+                draftCropRect = cropRect ?? fullImageSourceRect
+            }
+            onCropChanged?(cropRect)
+            applyCanvasSize()
+        }
         notifyHistoryChanged()
+        onDocumentChanged?()
         needsDisplay = true
     }
 
@@ -392,15 +515,86 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
         contentDidChange()
         annotationBoundsCache.removeAll(keepingCapacity: true)
         setSelectedAnnotation(nil)
+        onDocumentChanged?()
         needsDisplay = true
+    }
+
+    func duplicateSelectedAnnotation() {
+        guard isEditingEnabled else { return }
+        settleEditing()
+        guard let selectedAnnotationIndex,
+              annotations.indices.contains(selectedAnnotationIndex)
+        else {
+            return
+        }
+        let source = annotations[selectedAnnotationIndex]
+        let delta = clampedTranslation(for: source, proposed: NSSize(width: 16, height: 16))
+        let copy: Annotation
+        if case let .marker(_, center, color) = source {
+            let moved = NSPoint(x: center.x + delta.width, y: center.y + delta.height)
+            copy = .marker(number: nextMarkerNumber(), center: moved, color: color)
+        } else {
+            copy = source.translated(by: delta)
+        }
+        recordStateForUndo()
+        annotations.append(copy)
+        contentDidChange()
+        setSelectedAnnotation(annotations.count - 1)
+        invalidate(copy)
+        onDocumentChanged?()
+    }
+
+    func applyCrop() {
+        guard isEditingEnabled, tool == .crop else { return }
+        finishCropDrag()
+        let nextCrop = normalizedCropRect(draftCropRect)
+        if nextCrop != cropRect {
+            recordStateForUndo()
+            cropRect = nextCrop
+            contentDidChange()
+            annotationBoundsCache.removeAll(keepingCapacity: true)
+            onCropChanged?(cropRect)
+            onDocumentChanged?()
+        }
+        let target = previousNonCropTool == .crop ? .pen : previousNonCropTool
+        tool = target
+        onToolShortcut?(target)
+    }
+
+    func cancelCrop() {
+        guard tool == .crop else { return }
+        clearCropDragState()
+        draftCropRect = nil
+        let target = previousNonCropTool == .crop ? .pen : previousNonCropTool
+        tool = target
+        onToolShortcut?(target)
+    }
+
+    func resetCrop() {
+        guard isEditingEnabled, cropRect != nil else { return }
+        settleEditing()
+        recordStateForUndo()
+        cropRect = nil
+        if tool == .crop {
+            draftCropRect = fullImageSourceRect
+        }
+        contentDidChange()
+        annotationBoundsCache.removeAll(keepingCapacity: true)
+        onCropChanged?(nil)
+        onDocumentChanged?()
+        applyCanvasSize()
     }
 
     func renderedPNGData() -> Data? {
         settleEditing()
         if let cachedPNG, cachedPNG.revision == contentRevision { return cachedPNG.data }
+        let revision = contentRevision
         var result: Data?
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            result = renderer.renderedPNGData(annotations: annotations)
+            result = renderer.renderedPNGData(annotations: annotations, cropRect: cropRect)
+        }
+        if let result, revision == contentRevision {
+            cachedPNG = (revision, result)
         }
         return result
     }
@@ -411,7 +605,7 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
         let revision = contentRevision
         var snapshot: CGImage?
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            snapshot = renderer.renderedCGImage(annotations: annotations)
+            snapshot = renderer.renderedCGImage(annotations: annotations, cropRect: cropRect)
         }
         guard let image = snapshot else { return nil }
         guard let data = await PNGEncoder.encode(image), !Task.isCancelled else { return nil }
@@ -419,10 +613,30 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
         return data
     }
 
+    func renderedCGImageForOCR() -> CGImage? {
+        settleEditing()
+        var snapshot: CGImage?
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            snapshot = renderer.renderedCGImageForOCR(annotations: annotations, cropRect: cropRect)
+        }
+        return snapshot
+    }
+
+    private var fullImageSourceRect: NSRect {
+        NSRect(origin: .zero, size: image.size)
+    }
+
+    private var visibleSourceRect: NSRect {
+        if tool == .crop {
+            return fullImageSourceRect
+        }
+        return cropRect ?? fullImageSourceRect
+    }
+
     private var imageRect: NSRect {
-        let imageSize = image.size
+        let visibleSize = visibleSourceRect.size
         let scale = max(0.1, previewScale)
-        let size = NSSize(width: imageSize.width * scale, height: imageSize.height * scale)
+        let size = NSSize(width: visibleSize.width * scale, height: visibleSize.height * scale)
         return NSRect(
             x: bounds.midX - size.width / 2,
             y: bounds.midY - size.height / 2,
@@ -431,24 +645,43 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
         )
     }
 
-    private var imageTransform: (NSPoint) -> NSPoint {
+    private var annotationDisplayOffset: NSPoint {
         let rect = imageRect
-        let scaleX = rect.width / max(image.size.width, 1)
-        let scaleY = rect.height / max(image.size.height, 1)
+        let visible = visibleSourceRect
+        let scale = displayScale
+        return NSPoint(
+            x: rect.minX - visible.minX * scale,
+            y: rect.minY - visible.minY * scale
+        )
+    }
+
+    private var imageTransform: (NSPoint) -> NSPoint {
+        let offset = annotationDisplayOffset
+        let scale = displayScale
         return { point in
-            NSPoint(x: rect.minX + point.x * scaleX, y: rect.minY + point.y * scaleY)
+            NSPoint(x: offset.x + point.x * scale, y: offset.y + point.y * scale)
         }
     }
 
     private func imagePoint(from viewPoint: NSPoint) -> NSPoint? {
         let rect = imageRect
         guard rect.contains(viewPoint) else { return nil }
-        let scaleX = image.size.width / max(rect.width, 1)
-        let scaleY = image.size.height / max(rect.height, 1)
+        return unclampedImagePoint(from: viewPoint)
+    }
+
+    private func unclampedImagePoint(from viewPoint: NSPoint) -> NSPoint {
+        let rect = imageRect
+        let visible = visibleSourceRect
+        let scaleX = visible.width / max(rect.width, 1)
+        let scaleY = visible.height / max(rect.height, 1)
         return NSPoint(
-            x: (viewPoint.x - rect.minX) * scaleX,
-            y: (viewPoint.y - rect.minY) * scaleY
+            x: visible.minX + (viewPoint.x - rect.minX) * scaleX,
+            y: visible.minY + (viewPoint.y - rect.minY) * scaleY
         )
+    }
+
+    private func clampedImagePoint(from viewPoint: NSPoint) -> NSPoint {
+        MarkupGeometry.clampedPoint(unclampedImagePoint(from: viewPoint), in: visibleSourceRect)
     }
 
     private func viewPoint(from imagePoint: NSPoint) -> NSPoint {
@@ -460,6 +693,11 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
         annotations.append(annotation)
         contentDidChange()
         invalidate(annotation)
+        onDocumentChanged?()
+    }
+
+    private var currentSnapshot: CanvasSnapshot {
+        CanvasSnapshot(annotations: annotations, cropRect: cropRect)
     }
 
     private func contentDidChange() {
@@ -470,12 +708,23 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
     private func settleEditing() {
         commitActiveText()
         if selectionDragOriginalState != nil { finishSelectionMove() }
+        settleStyleDrag()
+        finishCropDrag()
         finishDrawing()
+    }
+
+    private func settleStyleDrag() {
+        guard let baseline = styleDragOriginalState else { return }
+        styleDragOriginalState = nil
+        if currentSnapshot != baseline {
+            pushUndoState(baseline)
+            onDocumentChanged?()
+        }
     }
 
     private func screenBounds(of index: Int) -> NSRect {
         if let cached = annotationBoundsCache[index] { return cached }
-        let rect = annotations[index].displayBounds(scale: displayScale, offset: imageRect.origin)
+        let rect = annotations[index].displayBounds(scale: displayScale, offset: annotationDisplayOffset)
         annotationBoundsCache[index] = rect
         return rect
     }
@@ -488,14 +737,103 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
 
     private func invalidate(_ annotation: Annotation?) {
         guard let annotation else { return }
-        setNeedsDisplay(annotation.displayBounds(scale: displayScale, offset: imageRect.origin).insetBy(dx: -10, dy: -10))
+        setNeedsDisplay(annotation.displayBounds(scale: displayScale, offset: annotationDisplayOffset).insetBy(dx: -10, dy: -10))
     }
 
-    func updateSelectedStyle(color: NSColor, width: CGFloat, fontSize: CGFloat) {
+    func previewSelectedStyle(
+        color: NSColor,
+        width: CGFloat,
+        fontSize: CGFloat,
+        textBackground: Bool? = nil
+    ) {
+        guard isEditingEnabled else { return }
+        commitActiveText()
+        if selectionDragOriginalState != nil { finishSelectionMove() }
+        finishDrawing()
+        guard let index = selectedAnnotationIndex, annotations.indices.contains(index) else { return }
+        if styleDragOriginalState == nil {
+            styleDragOriginalState = currentSnapshot
+        }
+        applyStyledUpdate(
+            at: index,
+            color: color,
+            width: width,
+            fontSize: fontSize,
+            textBackground: textBackground,
+            recordUndo: false
+        )
+    }
+
+    func commitSelectedStyle(
+        color: NSColor,
+        width: CGFloat,
+        fontSize: CGFloat,
+        textBackground: Bool? = nil
+    ) {
+        guard isEditingEnabled else { return }
+        commitActiveText()
+        if selectionDragOriginalState != nil { finishSelectionMove() }
+        finishDrawing()
+        guard let index = selectedAnnotationIndex, annotations.indices.contains(index) else {
+            styleDragOriginalState = nil
+            return
+        }
+        let baseline = styleDragOriginalState ?? currentSnapshot
+        applyStyledUpdate(
+            at: index,
+            color: color,
+            width: width,
+            fontSize: fontSize,
+            textBackground: textBackground,
+            recordUndo: false
+        )
+        styleDragOriginalState = nil
+        if currentSnapshot != baseline {
+            pushUndoState(baseline)
+            onDocumentChanged?()
+        }
+        onSelectionChanged?(true)
+    }
+
+    func updateSelectedStyle(
+        color: NSColor,
+        width: CGFloat,
+        fontSize: CGFloat,
+        textBackground: Bool? = nil
+    ) {
         guard isEditingEnabled else { return }
         settleEditing()
         guard let selected = selectedAnnotation else { return }
-        replaceSelection(with: selected.styled(color: color, width: min(24, max(1, width)), fontSize: min(96, max(12, fontSize))))
+        replaceSelection(with: selected.styled(
+            color: color,
+            width: min(24, max(1, width)),
+            fontSize: min(96, max(12, fontSize)),
+            textBackground: textBackground
+        ))
+    }
+
+    private func applyStyledUpdate(
+        at index: Int,
+        color: NSColor,
+        width: CGFloat,
+        fontSize: CGFloat,
+        textBackground: Bool?,
+        recordUndo: Bool
+    ) {
+        let old = annotations[index]
+        let updated = old.styled(
+            color: color,
+            width: min(24, max(1, width)),
+            fontSize: min(96, max(12, fontSize)),
+            textBackground: textBackground
+        )
+        guard old != updated else { return }
+        if recordUndo { recordStateForUndo() }
+        annotations[index] = updated
+        annotationBoundsCache[index] = nil
+        contentDidChange()
+        invalidate(old)
+        invalidate(updated)
     }
 
     private func replaceSelection(with annotation: Annotation) {
@@ -507,6 +845,7 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
         invalidate(old)
         invalidate(annotation)
         onSelectionChanged?(true)
+        onDocumentChanged?()
     }
 
     private func beginSelection(at point: NSPoint) {
@@ -515,7 +854,7 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
         guard let hitIndex else { return }
         selectionDragStart = point
         selectionDragOriginalAnnotation = annotations[hitIndex]
-        selectionDragOriginalState = annotations
+        selectionDragOriginalState = currentSnapshot
         selectionDidMove = false
         selectionResizeHandle = nil
     }
@@ -533,16 +872,15 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
         selectionResizeHandle = handle
         selectionDragStart = point
         selectionDragOriginalAnnotation = selectedAnnotation
-        selectionDragOriginalState = annotations
+        selectionDragOriginalState = currentSnapshot
         selectionDidMove = false
     }
 
-    private func resizeSelection(to viewPoint: NSPoint) {
+    private func resizeSelection(to viewPoint: NSPoint, constrain: Bool) {
         guard let handle = selectionResizeHandle, let original = selectionDragOriginalAnnotation,
               let index = selectedAnnotationIndex else { return }
-        let point = NSPoint(x: min(image.size.width, max(0, (viewPoint.x - imageRect.minX) / displayScale)),
-                            y: min(image.size.height, max(0, (viewPoint.y - imageRect.minY) / displayScale)))
-        let resized = original.resized(handle: handle, to: point)
+        let point = clampedImagePoint(from: viewPoint)
+        let resized = original.resized(handle: handle, to: point, constrain: constrain)
         invalidate(annotations[index])
         annotations[index] = resized
         annotationBoundsCache[index] = nil
@@ -572,7 +910,8 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
     }
 
     private func finishSelectionMove() {
-        if selectionDidMove, let originalState = selectionDragOriginalState {
+        let didMove = selectionDidMove
+        if didMove, let originalState = selectionDragOriginalState {
             pushUndoState(originalState)
         }
         selectionDragStart = nil
@@ -582,11 +921,15 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
         selectionResizeHandle = nil
         window?.invalidateCursorRects(for: self)
         invalidate(selectedAnnotation)
+        if didMove {
+            onDocumentChanged?()
+        }
     }
 
     private func cancelSelectionGesture() {
         if let originalState = selectionDragOriginalState {
-            annotations = originalState
+            annotations = originalState.annotations
+            cropRect = originalState.cropRect
             annotationBoundsCache.removeAll(keepingCapacity: true)
             contentDidChange()
         }
@@ -611,21 +954,23 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
         contentDidChange()
         invalidate(original)
         invalidate(annotations[selectedAnnotationIndex])
+        onDocumentChanged?()
     }
 
     private func clampedTranslation(for annotation: Annotation, proposed: NSSize) -> NSSize {
         let bounds = annotation.bounds
+        let limitRect = visibleSourceRect
         return NSSize(
             width: MarkupGeometry.clampedTranslationDelta(
-                minimum: bounds.minX,
-                maximum: bounds.maxX,
-                limit: image.size.width,
+                minimum: bounds.minX - limitRect.minX,
+                maximum: bounds.maxX - limitRect.minX,
+                limit: limitRect.width,
                 proposed: proposed.width
             ),
             height: MarkupGeometry.clampedTranslationDelta(
-                minimum: bounds.minY,
-                maximum: bounds.maxY,
-                limit: image.size.height,
+                minimum: bounds.minY - limitRect.minY,
+                maximum: bounds.maxY - limitRect.minY,
+                limit: limitRect.height,
                 proposed: proposed.height
             )
         )
@@ -640,10 +985,10 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
     }
 
     private func recordStateForUndo() {
-        pushUndoState(annotations)
+        pushUndoState(currentSnapshot)
     }
 
-    private func pushUndoState(_ state: [Annotation]) {
+    private func pushUndoState(_ state: CanvasSnapshot) {
         undoStack.append(state)
         if undoStack.count > 100 {
             undoStack.removeFirst(undoStack.count - 100)
@@ -694,30 +1039,268 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
         append(.mosaic(start: start, end: end, strength: currentWidth))
     }
 
+    // MARK: - Crop interactions
+
+    private func normalizedCropRect(_ candidate: NSRect?) -> NSRect? {
+        guard let candidate,
+              let clamped = MarkupGeometry.clampedCropRect(candidate, within: fullImageSourceRect)
+        else {
+            return nil
+        }
+        if abs(clamped.minX) < 1,
+           abs(clamped.minY) < 1,
+           abs(clamped.width - image.size.width) < 1,
+           abs(clamped.height - image.size.height) < 1 {
+            return nil
+        }
+        return clamped
+    }
+
+    private func cropHandles(for rect: NSRect) -> [NSPoint] {
+        [
+            NSPoint(x: rect.minX, y: rect.minY),
+            NSPoint(x: rect.midX, y: rect.minY),
+            NSPoint(x: rect.maxX, y: rect.minY),
+            NSPoint(x: rect.maxX, y: rect.midY),
+            NSPoint(x: rect.maxX, y: rect.maxY),
+            NSPoint(x: rect.midX, y: rect.maxY),
+            NSPoint(x: rect.minX, y: rect.maxY),
+            NSPoint(x: rect.minX, y: rect.midY)
+        ]
+    }
+
+    private func beginCropInteraction(at viewPoint: NSPoint) {
+        let current = draftCropRect ?? cropRect ?? fullImageSourceRect
+        if let handle = cropHandles(for: current).firstIndex(where: {
+            let center = imageTransform($0)
+            return hypot(center.x - viewPoint.x, center.y - viewPoint.y) <= 9
+        }) {
+            cropResizeHandle = handle
+            cropDragOriginalRect = current
+            cropDragStart = nil
+            cropIsMoving = false
+            return
+        }
+
+        guard let point = imagePoint(from: viewPoint) else { return }
+        if current.contains(point), current != fullImageSourceRect {
+            cropIsMoving = true
+            cropDragStart = point
+            cropDragOriginalRect = current
+            cropResizeHandle = nil
+        } else {
+            cropIsMoving = false
+            cropDragStart = point
+            cropDragOriginalRect = nil
+            cropResizeHandle = nil
+            draftCropRect = NSRect(origin: point, size: .zero)
+            needsDisplay = true
+        }
+    }
+
+    private func dragCrop(to point: NSPoint) {
+        if let handle = cropResizeHandle, let original = cropDragOriginalRect {
+            var left = original.minX
+            var right = original.maxX
+            var top = original.minY
+            var bottom = original.maxY
+            let minSize: CGFloat = 8
+            switch handle {
+            case 0:
+                left = min(point.x, right - minSize)
+                top = min(point.y, bottom - minSize)
+            case 1:
+                top = min(point.y, bottom - minSize)
+            case 2:
+                right = max(point.x, left + minSize)
+                top = min(point.y, bottom - minSize)
+            case 3:
+                right = max(point.x, left + minSize)
+            case 4:
+                right = max(point.x, left + minSize)
+                bottom = max(point.y, top + minSize)
+            case 5:
+                bottom = max(point.y, top + minSize)
+            case 6:
+                left = min(point.x, right - minSize)
+                bottom = max(point.y, top + minSize)
+            case 7:
+                left = min(point.x, right - minSize)
+            default:
+                break
+            }
+            if let clamped = MarkupGeometry.clampedCropRect(
+                NSRect(x: left, y: top, width: right - left, height: bottom - top),
+                within: fullImageSourceRect
+            ) {
+                draftCropRect = clamped
+                needsDisplay = true
+            }
+            return
+        }
+
+        if cropIsMoving, let start = cropDragStart, let original = cropDragOriginalRect {
+            let proposedX = point.x - start.x
+            let proposedY = point.y - start.y
+            let dx = MarkupGeometry.clampedTranslationDelta(
+                minimum: original.minX,
+                maximum: original.maxX,
+                limit: image.size.width,
+                proposed: proposedX
+            )
+            let dy = MarkupGeometry.clampedTranslationDelta(
+                minimum: original.minY,
+                maximum: original.maxY,
+                limit: image.size.height,
+                proposed: proposedY
+            )
+            draftCropRect = original.offsetBy(dx: dx, dy: dy)
+            needsDisplay = true
+            return
+        }
+
+        if let start = cropDragStart {
+            draftCropRect = MarkupGeometry.normalizedRect(from: start, to: point)
+                .intersection(fullImageSourceRect)
+            needsDisplay = true
+        }
+    }
+
+    private func finishCropDrag() {
+        defer { clearCropDragState() }
+        guard tool == .crop else { return }
+        if let draft = draftCropRect,
+           MarkupGeometry.clampedCropRect(draft, within: fullImageSourceRect) == nil {
+            draftCropRect = cropDragOriginalRect ?? cropRect ?? fullImageSourceRect
+            needsDisplay = true
+        }
+    }
+
+    private func clearCropDragState() {
+        cropDragStart = nil
+        cropDragOriginalRect = nil
+        cropResizeHandle = nil
+        cropIsMoving = false
+    }
+
+    private func drawCropOverlay(transform: (NSPoint) -> NSPoint) {
+        let activeCrop = draftCropRect ?? cropRect ?? fullImageSourceRect
+        guard activeCrop.width >= 1, activeCrop.height >= 1 else { return }
+
+        let fullScreen = NSRect(
+            origin: transform(.zero),
+            size: NSSize(width: image.size.width * displayScale, height: image.size.height * displayScale)
+        )
+        let cropScreen = MarkupGeometry.normalizedRect(
+            from: transform(activeCrop.origin),
+            to: transform(NSPoint(x: activeCrop.maxX, y: activeCrop.maxY))
+        )
+
+        let dim = NSBezierPath(rect: fullScreen)
+        dim.append(NSBezierPath(rect: cropScreen))
+        dim.windingRule = .evenOdd
+        NSColor.black.withAlphaComponent(0.46).setFill()
+        dim.fill()
+
+        NSColor.white.withAlphaComponent(0.32).setStroke()
+        let grid = NSBezierPath()
+        grid.lineWidth = 1
+        for step in [1.0 / 3.0, 2.0 / 3.0] {
+            let x = cropScreen.minX + cropScreen.width * step
+            grid.move(to: NSPoint(x: x, y: cropScreen.minY))
+            grid.line(to: NSPoint(x: x, y: cropScreen.maxY))
+            let y = cropScreen.minY + cropScreen.height * step
+            grid.move(to: NSPoint(x: cropScreen.minX, y: y))
+            grid.line(to: NSPoint(x: cropScreen.maxX, y: y))
+        }
+        grid.stroke()
+
+        let border = NSBezierPath(rect: cropScreen)
+        border.lineWidth = 2
+        NSColor.white.setStroke()
+        border.stroke()
+
+        for point in cropHandles(for: activeCrop) {
+            let center = transform(point)
+            let handle = NSBezierPath(
+                roundedRect: NSRect(x: center.x - 4.5, y: center.y - 4.5, width: 9, height: 9),
+                xRadius: 2,
+                yRadius: 2
+            )
+            NSColor.white.setFill()
+            handle.fill()
+            NSColor.controlAccentColor.setStroke()
+            handle.lineWidth = 1.5
+            handle.stroke()
+        }
+
+        let dims = renderer.pixelDimensions(for: activeCrop)
+        let badgeText = "\(dims.width) × \(dims.height) px"
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold),
+            .foregroundColor: NSColor.white
+        ]
+        let textSize = badgeText.size(withAttributes: attributes)
+        let badgeOriginY = cropScreen.maxY + 8 + textSize.height + 8 <= bounds.maxY
+            ? cropScreen.maxY + 8
+            : max(cropScreen.minY + 8, cropScreen.maxY - textSize.height - 14)
+        let badgeRect = NSRect(
+            x: max(8, min(bounds.maxX - textSize.width - 24, cropScreen.minX)),
+            y: badgeOriginY,
+            width: textSize.width + 16,
+            height: textSize.height + 8
+        )
+        NSColor.black.withAlphaComponent(0.72).setFill()
+        NSBezierPath(roundedRect: badgeRect, xRadius: 6, yRadius: 6).fill()
+        badgeText.draw(in: badgeRect.insetBy(dx: 8, dy: 4), withAttributes: attributes)
+    }
+
+    // MARK: - Text editing
+
     func editSelectedText() {
         guard isEditingEnabled, let index = selectedAnnotationIndex,
-              case let .text(text, origin, color, size, _) = annotations[index] else { return }
-        beginTextEditing(at: origin, text: text, color: color, fontSize: size, annotationIndex: index)
+              case let .text(text, origin, color, size, background) = annotations[index] else { return }
+        beginTextEditing(
+            at: origin,
+            text: text,
+            color: color,
+            fontSize: size,
+            background: background,
+            annotationIndex: index
+        )
     }
 
     private func beginTextEditing(
-        at point: NSPoint, text: String = "", color: NSColor? = nil,
-        fontSize: CGFloat? = nil, annotationIndex: Int? = nil
+        at point: NSPoint,
+        text: String = "",
+        color: NSColor? = nil,
+        fontSize: CGFloat? = nil,
+        background: Bool? = nil,
+        annotationIndex: Int? = nil
     ) {
         commitActiveText()
         selectionDidMove = false
         finishSelectionMove()
         activeTextColor = color ?? currentColor
         activeTextFontSize = fontSize ?? currentFontSize
+        activeTextBackground = background ?? currentTextBackground
         activeTextAnnotationIndex = annotationIndex
         activeTextOriginal = annotationIndex.map { annotations[$0] }
         invalidate(activeTextOriginal)
+
         let viewPoint = viewPoint(from: point)
-        let field = NSTextField(frame: NSRect(x: viewPoint.x, y: viewPoint.y, width: 260,
-                                              height: max(activeTextFontSize * displayScale + 14, 38)))
+        let font = NSFont.systemFont(ofSize: activeTextFontSize * displayScale, weight: .semibold)
+        let fieldHeight = max(activeTextFontSize * displayScale + 14, 38)
+        let availableWidth = max(140, bounds.maxX - 12 - viewPoint.x)
+        let measuredWidth = text.isEmpty ? 0 : text.size(withAttributes: [.font: font]).width + 36
+        let initialWidth = min(availableWidth, max(160, measuredWidth))
+        let clampedX = min(max(8, viewPoint.x), max(8, bounds.maxX - initialWidth - 8))
+        let clampedY = min(max(8, viewPoint.y), max(8, bounds.maxY - fieldHeight - 8))
+
+        let field = NSTextField(frame: NSRect(x: clampedX, y: clampedY, width: initialWidth, height: fieldHeight))
         field.stringValue = text
         field.placeholderString = "Text"
-        field.font = .systemFont(ofSize: activeTextFontSize * displayScale, weight: .semibold)
+        field.font = font
         field.textColor = activeTextColor
         field.backgroundColor = NSColor.textBackgroundColor.withAlphaComponent(0.92)
         field.isBordered = true
@@ -741,6 +1324,7 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
         activeTextOrigin = nil
         activeTextAnnotationIndex = nil
         activeTextOriginal = nil
+        field?.delegate = nil
         field?.removeFromSuperview()
         window?.makeFirstResponder(self)
     }
@@ -755,14 +1339,14 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
         let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let index = activeTextAnnotationIndex
         let original = activeTextOriginal
-        let background: Bool
-        if let original, case let .text(_, _, _, _, existingBackground) = original {
-            background = existingBackground
-        } else {
-            background = true
-        }
-        let updated = Annotation.text(text, origin: origin, color: activeTextColor,
-                                      fontSize: activeTextFontSize, background: background)
+        let background = activeTextBackground
+        let updated = Annotation.text(
+            text,
+            origin: origin,
+            color: activeTextColor,
+            fontSize: activeTextFontSize,
+            background: background
+        )
         cancelActiveText()
         if let index, annotations.indices.contains(index), let original {
             guard updated != original else { return }
@@ -778,8 +1362,22 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
                 onSelectionChanged?(selectedAnnotationIndex != nil)
             }
             contentDidChange()
+            onDocumentChanged?()
         } else if !text.isEmpty {
             append(updated)
+        }
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        guard let field = activeTextField else { return }
+        let font = field.font ?? NSFont.systemFont(ofSize: activeTextFontSize * displayScale, weight: .semibold)
+        let measured = field.stringValue.size(withAttributes: [.font: font]).width + 36
+        let maxAllowed = max(160, bounds.maxX - field.frame.minX - 12)
+        let newWidth = min(maxAllowed, max(160, measured))
+        if abs(field.frame.width - newWidth) > 2 {
+            var frame = field.frame
+            frame.size.width = newWidth
+            field.frame = frame
         }
     }
 
@@ -868,7 +1466,6 @@ final class MarkupCanvasView: NSView, NSTextFieldDelegate {
 
     private var displayScale: CGFloat {
         let rect = imageRect
-        return rect.width / max(image.size.width, 1)
+        return rect.width / max(visibleSourceRect.width, 1)
     }
-
 }

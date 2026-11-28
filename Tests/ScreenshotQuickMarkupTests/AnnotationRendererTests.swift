@@ -96,6 +96,89 @@ struct AnnotationRendererTests {
         #expect(centerWithBorder == centerWithoutBorder)
     }
 
+    @Test("Cropped export slices native pixels and remaps annotation coordinates")
+    func croppedExport() throws {
+        let bitmap = try makeBitmap(width: 160, height: 120)
+        let red = NSColor(calibratedRed: 1, green: 0, blue: 0, alpha: 1)
+        let green = NSColor(calibratedRed: 0, green: 1, blue: 0, alpha: 1)
+        let blue = NSColor(calibratedRed: 0, green: 0, blue: 1, alpha: 1)
+        let yellow = NSColor(calibratedRed: 1, green: 1, blue: 0, alpha: 1)
+        for y in 0..<120 {
+            for x in 0..<160 {
+                let color: NSColor = switch (x >= 80, y >= 60) {
+                case (false, false): red
+                case (true, false): green
+                case (false, true): blue
+                case (true, true): yellow
+                }
+                bitmap.setColor(color, atX: x, y: y)
+            }
+        }
+        let image = NSImage(size: NSSize(width: 80, height: 60))
+        image.addRepresentation(bitmap)
+        let renderer = AnnotationRenderer(image: image)
+        // Crop the central 40x30 region spanning all four colored quadrants.
+        let cropRect = NSRect(x: 20, y: 15, width: 40, height: 30)
+        let mark = Annotation.redaction(start: NSPoint(x: 35, y: 25), end: NSPoint(x: 45, y: 35))
+
+        let data = try #require(renderer.renderedPNGData(annotations: [mark], cropRect: cropRect))
+        let cropped = try #require(NSBitmapImageRep(data: data))
+        #expect(cropped.pixelsWide == 80)
+        #expect(cropped.pixelsHigh == 60)
+        try expectDominantChannel(cropped, x: 10, y: 10, channel: .red)
+        try expectDominantChannel(cropped, x: 70, y: 10, channel: .green)
+        try expectDominantChannel(cropped, x: 10, y: 50, channel: .blue)
+        let bottomRight = try #require(cropped.colorAt(x: 70, y: 50)?.usingColorSpace(.deviceRGB))
+        #expect(bottomRight.redComponent > 0.8 && bottomRight.greenComponent > 0.8 && bottomRight.blueComponent < 0.4)
+        let redactedPixel = try #require(cropped.colorAt(x: 40, y: 30)?.usingColorSpace(.deviceRGB))
+        #expect(redactedPixel.redComponent < 0.05)
+        #expect(redactedPixel.greenComponent < 0.05)
+        #expect(redactedPixel.blueComponent < 0.05)
+    }
+
+    @Test("OCR snapshot keeps privacy masks while hiding regular annotations")
+    func ocrSnapshotHidesPenAndKeepsRedaction() throws {
+        let renderer = AnnotationRenderer(image: try makeImage())
+        let annotations: [Annotation] = [
+            .stroke(points: [NSPoint(x: 10, y: 10), NSPoint(x: 70, y: 10)], color: .green, width: 8, alpha: 1),
+            .redaction(start: NSPoint(x: 10, y: 40), end: NSPoint(x: 70, y: 55))
+        ]
+        let ocrCG = try #require(renderer.renderedCGImageForOCR(annotations: annotations))
+        let ocrRep = NSBitmapImageRep(cgImage: ocrCG)
+        try expectDominantChannel(ocrRep, x: 80, y: 20, channel: .red)
+        let redacted = try #require(ocrRep.colorAt(x: 80, y: 95)?.usingColorSpace(.deviceRGB))
+        #expect(redacted.redComponent < 0.05)
+        #expect(redacted.blueComponent < 0.05)
+    }
+
+    @Test("Arrow shaft stops cleanly inside arrowhead without poking past tip")
+    func arrowTipDoesNotOvershoot() throws {
+        let bitmap = try makeBitmap(width: 120, height: 80)
+        let white = NSColor(calibratedRed: 1, green: 1, blue: 1, alpha: 1)
+        for y in 0..<80 {
+            for x in 0..<120 {
+                bitmap.setColor(white, atX: x, y: y)
+            }
+        }
+        let image = NSImage(size: NSSize(width: 120, height: 80))
+        image.addRepresentation(bitmap)
+        let renderer = AnnotationRenderer(image: image)
+        let arrow = Annotation.shape(
+            kind: .arrow,
+            start: NSPoint(x: 20, y: 40),
+            end: NSPoint(x: 80, y: 40),
+            color: .red,
+            width: 8
+        )
+        let data = try #require(renderer.renderedPNGData(annotations: [arrow]))
+        let rendered = try #require(NSBitmapImageRep(data: data))
+        // 3 pixels past tip (x = 83, y = 40) must remain white rather than rounded stroke overshoot.
+        let pastTip = try #require(rendered.colorAt(x: 83, y: 40)?.usingColorSpace(.deviceRGB))
+        #expect(pastTip.redComponent > 0.95)
+        #expect(pastTip.greenComponent > 0.95)
+        #expect(pastTip.blueComponent > 0.95)
+    }
+
     private func makeImage() throws -> NSImage {
         let bitmap = try makeBitmap(width: 160, height: 120)
         let red = NSColor(calibratedRed: 1, green: 0, blue: 0, alpha: 1)

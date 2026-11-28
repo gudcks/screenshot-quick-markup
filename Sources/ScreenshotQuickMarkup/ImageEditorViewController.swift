@@ -4,11 +4,19 @@ final class ImageEditorViewController: NSViewController {
     var onCopy: (() -> Void)?
     var onSave: (() -> Void)?
     var onDone: (() -> Void)?
+    var onCopyText: (() -> Void)?
     var onOpenImage: ((NSImage) -> Void)?
+    var onCropChanged: ((NSRect?) -> Void)?
+    var onDocumentChanged: (() -> Void)?
 
-    private let image: NSImage
+    let image: NSImage
+    var currentTool: MarkupTool { canvasView.tool }
+    var currentAnnotations: [Annotation] { canvasView.currentAnnotations }
+    var currentCropRect: NSRect? { canvasView.currentCropRect }
+
     private let canvasView: MarkupCanvasView
     private let scrollView = NSScrollView()
+    private let dimensionsLabel = NSTextField(labelWithString: "")
     private let toolButtons = NSStackView()
     private let colorSwatches = NSStackView()
     private var swatchButtons: [ColorSwatchButton] = []
@@ -16,11 +24,13 @@ final class ImageEditorViewController: NSViewController {
     private let colorControls = NSStackView()
     private let widthControls = NSStackView()
     private let fontControls = NSStackView()
+    private let cropControls = NSStackView()
     private let widthLabel = NSTextField(labelWithString: "Size")
     private let widthValueLabel = NSTextField(labelWithString: "4")
-    private let widthSlider = NSSlider(value: 4, minValue: 1, maxValue: 24, target: nil, action: nil)
-    private let fontSizeSlider = NSSlider(value: 28, minValue: 12, maxValue: 96, target: nil, action: nil)
+    private let widthSlider = InspectorSlider(value: 4, minValue: 1, maxValue: 24, target: nil, action: nil)
+    private let fontSizeSlider = InspectorSlider(value: 28, minValue: 12, maxValue: 96, target: nil, action: nil)
     private let fontSizeValueLabel = NSTextField(labelWithString: "28 pt")
+    private let textBackgroundCheckbox = NSButton(checkboxWithTitle: "Background", target: nil, action: nil)
     private let inspectorTitleLabel = NSTextField(labelWithString: "Pen")
     private let inspectorContextLabel = NSTextField(labelWithString: "TOOL")
     private let instructionsLabel = NSTextField(wrappingLabelWithString: "")
@@ -39,6 +49,11 @@ final class ImageEditorViewController: NSViewController {
         action: #selector(redoTapped),
         tooltip: "Redo (⌘⇧Z)"
     )
+    private lazy var ocrButton = iconButton(
+        symbolName: "text.viewfinder",
+        action: #selector(copyTextTapped),
+        tooltip: "Copy Text (OCR) (⌘⇧T)"
+    )
     private lazy var editTextButton = actionButton(
         title: "Edit Text",
         symbolName: "character.cursor.ibeam",
@@ -48,6 +63,16 @@ final class ImageEditorViewController: NSViewController {
         title: "Delete",
         symbolName: "trash",
         action: #selector(deleteTapped)
+    )
+    private lazy var applyCropButton = actionButton(
+        title: "Apply Crop",
+        symbolName: "checkmark",
+        action: #selector(applyCropTapped)
+    )
+    private lazy var resetCropButton = actionButton(
+        title: "Reset Crop",
+        symbolName: "arrow.counterclockwise",
+        action: #selector(resetCropTapped)
     )
     private lazy var copyButton = headerButton(
         title: "Copy",
@@ -68,13 +93,21 @@ final class ImageEditorViewController: NSViewController {
             action: #selector(doneTapped),
             width: 132
         )
-        button.toolTip = "Copy edited image and close window"
+        button.toolTip = "Copy edited image and close window (⌘Return)"
         return button
     }()
 
-    init(image: NSImage) {
+    init(
+        image: NSImage,
+        initialAnnotations: [Annotation] = [],
+        initialCropRect: NSRect? = nil
+    ) {
         self.image = image
-        canvasView = MarkupCanvasView(image: image)
+        canvasView = MarkupCanvasView(
+            image: image,
+            initialAnnotations: initialAnnotations,
+            initialCropRect: initialCropRect
+        )
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -93,12 +126,9 @@ final class ImageEditorViewController: NSViewController {
         titleLabel.font = .systemFont(ofSize: 14, weight: .semibold)
         titleLabel.textColor = .labelColor
 
-        let dimensions = nativePixelDimensions
-        let dimensionsLabel = NSTextField(
-            labelWithString: "\(dimensions.width) × \(dimensions.height) px"
-        )
         dimensionsLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         dimensionsLabel.textColor = .secondaryLabelColor
+        updateDimensionsLabel()
 
         let titleStack = NSStackView(views: [titleLabel, dimensionsLabel])
         titleStack.orientation = .vertical
@@ -109,11 +139,11 @@ final class ImageEditorViewController: NSViewController {
             title: "Open",
             symbolName: "folder",
             action: #selector(openTapped),
-            width: 76
+            width: 74
         )
         let headerRow = NSStackView(views: [
             titleStack, openButton, flexibleSpacer(), undoButton, redoButton,
-            copyButton, saveButton, doneButton
+            ocrButton, copyButton, saveButton, doneButton
         ])
         headerRow.orientation = .horizontal
         headerRow.alignment = .centerY
@@ -123,7 +153,7 @@ final class ImageEditorViewController: NSViewController {
 
         toolButtons.orientation = .vertical
         toolButtons.alignment = .centerX
-        toolButtons.spacing = 3
+        toolButtons.spacing = 2
         toolButtons.translatesAutoresizingMaskIntoConstraints = false
         for tool in MarkupTool.allCases {
             let button = ToolButton(tool: tool)
@@ -212,8 +242,16 @@ final class ImageEditorViewController: NSViewController {
 
     func undo() { canvasView.undo() }
     func redo() { canvasView.redo() }
+    func duplicateSelection() { canvasView.duplicateSelectedAnnotation() }
+    func applyCrop() { canvasView.applyCrop() }
+    func resetCrop() { canvasView.resetCrop() }
+    func zoomIn() { canvasView.zoomIn(in: scrollView.contentView.bounds.size) }
+    func zoomOut() { canvasView.zoomOut(in: scrollView.contentView.bounds.size) }
+    func zoomActualSize() { canvasView.zoomActualSize(in: scrollView.contentView.bounds.size) }
+    func zoomToFit() { canvasView.zoomToFit(in: scrollView.contentView.bounds.size) }
     func renderedPNGData() -> Data? { canvasView.renderedPNGData() }
     func renderedPNGDataAsync() async -> Data? { await canvasView.renderedPNGDataAsync() }
+    func renderedCGImageForOCR() -> CGImage? { canvasView.renderedCGImageForOCR() }
 
     func focusCanvas() {
         loadViewIfNeeded()
@@ -230,10 +268,22 @@ final class ImageEditorViewController: NSViewController {
         copyButton.isEnabled = !exporting
         saveButton.isEnabled = !exporting
         doneButton.isEnabled = !exporting
+        ocrButton.isEnabled = !exporting
         canvasView.isEditingEnabled = !exporting
         if exporting {
             NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(clearStatus), object: nil)
             statusLabel.stringValue = "Preparing image…"
+            statusLabel.textColor = .secondaryLabelColor
+            statusLabel.toolTip = nil
+        }
+    }
+
+    func setRecognizingText(_ recognizing: Bool) {
+        loadViewIfNeeded()
+        ocrButton.isEnabled = !recognizing && canvasView.isEditingEnabled
+        if recognizing {
+            NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(clearStatus), object: nil)
+            statusLabel.stringValue = "Recognizing text…"
             statusLabel.textColor = .secondaryLabelColor
             statusLabel.toolTip = nil
         }
@@ -302,7 +352,8 @@ final class ImageEditorViewController: NSViewController {
         widthSlider.doubleValue = Double(EditorPreferences.width)
         widthSlider.target = self
         widthSlider.action = #selector(styleChanged)
-        widthSlider.isContinuous = false
+        widthSlider.onDragEnded = { [weak self] in self?.commitInspectorStyleDrag() }
+        widthSlider.isContinuous = true
         widthSlider.toolTip = "Stroke width or effect strength"
         widthSlider.setAccessibilityLabel("Annotation size")
         configureSliderSection(widthControls, titleLabel: widthLabel, slider: widthSlider, valueLabel: widthValueLabel)
@@ -311,10 +362,25 @@ final class ImageEditorViewController: NSViewController {
         fontSizeSlider.doubleValue = Double(EditorPreferences.fontSize)
         fontSizeSlider.target = self
         fontSizeSlider.action = #selector(styleChanged)
-        fontSizeSlider.isContinuous = false
+        fontSizeSlider.onDragEnded = { [weak self] in self?.commitInspectorStyleDrag() }
+        fontSizeSlider.isContinuous = true
         fontSizeSlider.toolTip = "Text size"
         fontSizeSlider.setAccessibilityLabel("Text size")
         configureSliderSection(fontControls, titleLabel: sectionLabel("TEXT SIZE"), slider: fontSizeSlider, valueLabel: fontSizeValueLabel)
+
+        textBackgroundCheckbox.state = EditorPreferences.textBackground ? .on : .off
+        textBackgroundCheckbox.font = .systemFont(ofSize: 11, weight: .medium)
+        textBackgroundCheckbox.target = self
+        textBackgroundCheckbox.action = #selector(styleChanged)
+        textBackgroundCheckbox.toolTip = "Toggle pill background behind text"
+        fontControls.addArrangedSubview(textBackgroundCheckbox)
+
+        cropControls.orientation = .horizontal
+        cropControls.distribution = .fillEqually
+        cropControls.spacing = 6
+        cropControls.translatesAutoresizingMaskIntoConstraints = false
+        cropControls.addArrangedSubview(applyCropButton)
+        cropControls.addArrangedSubview(resetCropButton)
     }
 
     private func makeInspectorStack() -> NSStackView {
@@ -325,7 +391,7 @@ final class ImageEditorViewController: NSViewController {
         actionRow.spacing = 6
         let stack = NSStackView(views: [
             inspectorContextLabel, inspectorTitleLabel, instructionsLabel, selectionHintLabel,
-            divider, colorControls, widthControls, fontControls, actionRow
+            divider, colorControls, widthControls, fontControls, cropControls, actionRow
         ])
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -336,7 +402,7 @@ final class ImageEditorViewController: NSViewController {
         stack.translatesAutoresizingMaskIntoConstraints = false
         divider.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         actionRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        for section in [colorControls, widthControls, fontControls] {
+        for section in [colorControls, widthControls, fontControls, cropControls] {
             section.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
         return stack
@@ -353,10 +419,10 @@ final class ImageEditorViewController: NSViewController {
         zoomLabel.alignment = .center
         zoomLabel.widthAnchor.constraint(equalToConstant: 48).isActive = true
 
-        let zoomOut = iconButton(symbolName: "minus", action: #selector(zoomOutTapped), tooltip: "Zoom out")
-        let fit = footerButton(title: "Fit", action: #selector(fitTapped), tooltip: "Fit to window")
-        let actual = footerButton(title: "1:1", action: #selector(actualSizeTapped), tooltip: "Actual size")
-        let zoomIn = iconButton(symbolName: "plus", action: #selector(zoomInTapped), tooltip: "Zoom in")
+        let zoomOut = iconButton(symbolName: "minus", action: #selector(zoomOutTapped), tooltip: "Zoom out (⌘-)")
+        let fit = footerButton(title: "Fit", action: #selector(fitTapped), tooltip: "Fit to window (⌘9)")
+        let actual = footerButton(title: "1:1", action: #selector(actualSizeTapped), tooltip: "Actual size (⌘0)")
+        let zoomIn = iconButton(symbolName: "plus", action: #selector(zoomInTapped), tooltip: "Zoom in (⌘+)")
         for button in [zoomOut, zoomIn] {
             button.controlSize = .small
             button.widthAnchor.constraint(equalToConstant: 26).isActive = true
@@ -385,6 +451,14 @@ final class ImageEditorViewController: NSViewController {
         canvasView.onToolShortcut = { [weak self] tool in self?.setTool(tool) }
         canvasView.onZoomChanged = { [weak self] percentage in self?.zoomLabel.stringValue = "\(percentage)%" }
         canvasView.onImageDropped = { [weak self] image in self?.onOpenImage?(image) }
+        canvasView.onCropChanged = { [weak self] cropRect in
+            self?.updateDimensionsLabel()
+            self?.updateInspector()
+            self?.onCropChanged?(cropRect)
+        }
+        canvasView.onDocumentChanged = { [weak self] in
+            self?.onDocumentChanged?()
+        }
         zoomLabel.stringValue = "\(canvasView.zoomPercentage)%"
     }
 
@@ -395,22 +469,58 @@ final class ImageEditorViewController: NSViewController {
         let color = colorWell.color
         let width = CGFloat(widthSlider.doubleValue)
         let fontSize = CGFloat(fontSizeSlider.doubleValue)
+        let textBackground = textBackgroundCheckbox.state == .on
+
         canvasView.currentColor = color
         canvasView.currentWidth = width
         canvasView.currentFontSize = fontSize
+        canvasView.currentTextBackground = textBackground
         EditorPreferences.color = color
         EditorPreferences.width = width
         EditorPreferences.fontSize = fontSize
+        EditorPreferences.textBackground = textBackground
         updateStyleLabels()
         updateSelectedColorSwatches()
-        if canvasView.selectedAnnotation != nil {
-            canvasView.updateSelectedStyle(color: color, width: width, fontSize: fontSize)
+
+        guard canvasView.selectedAnnotation != nil else { return }
+        let eventType = NSApp.currentEvent?.type
+        if eventType == .leftMouseDown || eventType == .leftMouseDragged {
+            canvasView.previewSelectedStyle(
+                color: color,
+                width: width,
+                fontSize: fontSize,
+                textBackground: textBackground
+            )
+        } else if eventType == .leftMouseUp {
+            canvasView.commitSelectedStyle(
+                color: color,
+                width: width,
+                fontSize: fontSize,
+                textBackground: textBackground
+            )
+        } else {
+            canvasView.updateSelectedStyle(
+                color: color,
+                width: width,
+                fontSize: fontSize,
+                textBackground: textBackground
+            )
         }
     }
 
     @objc private func selectSwatch(_ sender: ColorSwatchButton) {
         colorWell.color = sender.color
         styleChanged()
+    }
+
+    private func commitInspectorStyleDrag() {
+        guard !isSynchronizingInspector, canvasView.selectedAnnotation != nil else { return }
+        canvasView.commitSelectedStyle(
+            color: colorWell.color,
+            width: CGFloat(widthSlider.doubleValue),
+            fontSize: CGFloat(fontSizeSlider.doubleValue),
+            textBackground: textBackgroundCheckbox.state == .on
+        )
     }
 
     @objc private func openTapped() {
@@ -424,14 +534,17 @@ final class ImageEditorViewController: NSViewController {
     @objc private func copyTapped() { onCopy?() }
     @objc private func saveTapped() { onSave?() }
     @objc private func doneTapped() { onDone?() }
+    @objc private func copyTextTapped() { onCopyText?() }
     @objc private func undoTapped() { undo() }
     @objc private func redoTapped() { redo() }
     @objc private func deleteTapped() { canvasView.deleteSelectedAnnotation() }
     @objc private func editTextTapped() { canvasView.editSelectedText() }
-    @objc private func zoomOutTapped() { canvasView.zoomOut(in: scrollView.contentView.bounds.size) }
-    @objc private func actualSizeTapped() { canvasView.zoomActualSize(in: scrollView.contentView.bounds.size) }
-    @objc private func fitTapped() { canvasView.zoomToFit(in: scrollView.contentView.bounds.size) }
-    @objc private func zoomInTapped() { canvasView.zoomIn(in: scrollView.contentView.bounds.size) }
+    @objc private func applyCropTapped() { canvasView.applyCrop() }
+    @objc private func resetCropTapped() { canvasView.resetCrop() }
+    @objc private func zoomOutTapped() { zoomOut() }
+    @objc private func actualSizeTapped() { zoomActualSize() }
+    @objc private func fitTapped() { zoomToFit() }
+    @objc private func zoomInTapped() { zoomIn() }
 
     @objc private func clearStatus() {
         statusLabel.stringValue = "Ready"
@@ -443,10 +556,11 @@ final class ImageEditorViewController: NSViewController {
         guard canvasView.isEditingEnabled else { return }
         canvasView.tool = tool
         EditorPreferences.tool = tool
-        if tool != .select {
+        if tool != .select && tool != .crop {
             colorWell.color = EditorPreferences.color
             widthSlider.doubleValue = Double(EditorPreferences.width)
             fontSizeSlider.doubleValue = Double(EditorPreferences.fontSize)
+            textBackgroundCheckbox.state = EditorPreferences.textBackground ? .on : .off
             styleChanged()
         }
         updateSelectedToolButtons()
@@ -462,6 +576,9 @@ final class ImageEditorViewController: NSViewController {
             if let color = selection.color { colorWell.color = color }
             if let width = selection.editableWidth { widthSlider.doubleValue = Double(width) }
             if let fontSize = selection.fontSize { fontSizeSlider.doubleValue = Double(fontSize) }
+            if let background = selection.textBackground {
+                textBackgroundCheckbox.state = background ? .on : .off
+            }
             isSynchronizingInspector = false
         }
 
@@ -471,11 +588,13 @@ final class ImageEditorViewController: NSViewController {
         if canvasView.tool == .select {
             if let selection {
                 selectionHintLabel.stringValue = selection.canResize
-                    ? "Drag to move. Drag handles to resize."
-                    : "Drag to move. Arrow keys nudge."
+                    ? "Drag to move. Hold Shift while resizing to constrain."
+                    : "Drag to move. Arrow keys nudge. ⌘D duplicates."
             } else {
                 selectionHintLabel.stringValue = "Choose an annotation on the canvas."
             }
+        } else if canvasView.tool == .crop {
+            selectionHintLabel.stringValue = "Return applies crop. Esc cancels."
         } else {
             selectionHintLabel.stringValue = "Shortcut: \(canvasView.tool.shortcut)"
         }
@@ -490,9 +609,19 @@ final class ImageEditorViewController: NSViewController {
         let usesFontSize = canvasView.tool == .select
             ? selection?.fontSize != nil
             : displayedTool == .text
+
         colorControls.isHidden = !usesColor
         widthControls.isHidden = !usesWidth
         fontControls.isHidden = !usesFontSize
+
+        let isCropTool = canvasView.tool == .crop
+        let isCropped = canvasView.currentCropRect != nil
+        cropControls.isHidden = !(isCropTool || isCropped)
+        applyCropButton.isHidden = !isCropTool
+        applyCropButton.isEnabled = isCropTool
+        resetCropButton.isHidden = !isCropped
+        resetCropButton.isEnabled = isCropped
+
         editTextButton.isHidden = selection?.tool != .text
         deleteButton.isHidden = !hasSelection
         editTextButton.isEnabled = selection?.tool == .text
@@ -505,11 +634,12 @@ final class ImageEditorViewController: NSViewController {
         guard let tool else { return "Select an annotation to adjust its style or remove it." }
         switch tool {
         case .select: return "Click an annotation, then drag it to reposition."
+        case .crop: return "Drag handles or draw a region to frame the exported screenshot."
         case .pen: return "Draw freehand lines directly on the screenshot."
         case .highlighter: return "Drag across content to add translucent emphasis."
-        case .arrow: return "Drag from the tail toward the point of interest."
-        case .rectangle: return "Drag to frame an area with a crisp outline."
-        case .ellipse: return "Drag to circle a detail or region."
+        case .arrow: return "Drag from tail to target. Hold Shift for 45° snap."
+        case .rectangle: return "Drag to frame an area. Hold Shift for a square."
+        case .ellipse: return "Drag to circle a detail. Hold Shift for a circle."
         case .mosaic: return "Pixelate an area. Use Redact for opaque coverage."
         case .redaction: return "Drag over sensitive content to cover it completely."
         case .marker: return "Click to place the next numbered marker."
@@ -520,7 +650,7 @@ final class ImageEditorViewController: NSViewController {
 
     private func toolUsesColor(_ tool: MarkupTool) -> Bool {
         switch tool {
-        case .select, .mosaic, .redaction: return false
+        case .select, .crop, .mosaic, .redaction: return false
         case .pen, .highlighter, .arrow, .rectangle, .ellipse, .marker, .check, .text: return true
         }
     }
@@ -528,7 +658,7 @@ final class ImageEditorViewController: NSViewController {
     private func toolUsesWidth(_ tool: MarkupTool) -> Bool {
         switch tool {
         case .pen, .highlighter, .arrow, .rectangle, .ellipse, .mosaic: return true
-        case .select, .redaction, .marker, .check, .text: return false
+        case .select, .crop, .redaction, .marker, .check, .text: return false
         }
     }
 
@@ -545,6 +675,12 @@ final class ImageEditorViewController: NSViewController {
         fontSizeValueLabel.stringValue = "\(Int(fontSizeSlider.doubleValue.rounded())) pt"
     }
 
+    private func updateDimensionsLabel() {
+        let dimensions = canvasView.effectivePixelDimensions
+        let suffix = canvasView.currentCropRect != nil ? " (cropped)" : ""
+        dimensionsLabel.stringValue = "\(dimensions.width) × \(dimensions.height) px\(suffix)"
+    }
+
     private func updateHistoryControls(canUndo: Bool, canRedo: Bool) {
         undoButton.isEnabled = canUndo
         redoButton.isEnabled = canRedo
@@ -552,7 +688,7 @@ final class ImageEditorViewController: NSViewController {
 
     private func updateSelectedColorSwatches() {
         for swatch in swatchButtons {
-            swatch.isSelectedColor = swatch.color.isEqual(colorWell.color)
+            swatch.isSelectedColor = swatch.color.isApproximatelyEqual(to: colorWell.color)
         }
     }
 
@@ -605,7 +741,7 @@ final class ImageEditorViewController: NSViewController {
     }
 
     private func makeSurface(material: NSVisualEffectView.Material) -> NSVisualEffectView {
-        let surface = NSVisualEffectView()
+        let surface = BorderedVisualEffectView()
         surface.material = material
         surface.blendingMode = .withinWindow
         surface.state = .active
@@ -613,15 +749,6 @@ final class ImageEditorViewController: NSViewController {
         surface.layer?.borderColor = NSColor.separatorColor.cgColor
         surface.layer?.borderWidth = 0.5
         return surface
-    }
-
-    private var nativePixelDimensions: (width: Int, height: Int) {
-        let representationWidth = image.representations.map(\.pixelsWide).filter { $0 > 0 }.max()
-        let representationHeight = image.representations.map(\.pixelsHigh).filter { $0 > 0 }.max()
-        return (
-            representationWidth ?? max(1, Int(image.size.width.rounded())),
-            representationHeight ?? max(1, Int(image.size.height.rounded()))
-        )
     }
 
     private func separator() -> NSBox {
@@ -733,6 +860,24 @@ final class ImageEditorViewController: NSViewController {
     }
 }
 
+private final class InspectorSlider: NSSlider {
+    var onDragEnded: (() -> Void)?
+
+    override func mouseDown(with event: NSEvent) {
+        super.mouseDown(with: event)
+        onDragEnded?()
+    }
+}
+
+private final class BorderedVisualEffectView: NSVisualEffectView {
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.borderColor = NSColor.separatorColor.cgColor
+        }
+    }
+}
+
 private final class PrimaryActionButton: NSButton {
     override var isEnabled: Bool {
         didSet {
@@ -783,8 +928,8 @@ private final class ToolButton: NSButton {
         setAccessibilityHelp("Keyboard shortcut \(tool.shortcut)")
         translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            widthAnchor.constraint(equalToConstant: 36),
-            heightAnchor.constraint(equalToConstant: 36)
+            widthAnchor.constraint(equalToConstant: 34),
+            heightAnchor.constraint(equalToConstant: 34)
         ])
     }
 

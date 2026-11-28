@@ -186,6 +186,117 @@ struct CanvasEditingTests {
         #expect(editor.string.isEmpty)
     }
 
+    @Test("Nondestructive crop supports apply, undo, redo, re-expand, and reset")
+    func cropLifecycle() throws {
+        let canvas = makeCanvas()
+        let uncropped = try #require(canvas.renderedPNGData())
+        let uncroppedBitmap = try #require(NSBitmapImageRep(data: uncropped))
+
+        canvas.tool = .crop
+        try drag(canvas, from: NSPoint(x: 20, y: 15), to: NSPoint(x: 100, y: 75))
+        canvas.applyCrop()
+
+        #expect(canvas.cropRect == NSRect(x: 20, y: 15, width: 80, height: 60))
+        #expect(canvas.tool == .pen)
+        let croppedData = try #require(canvas.renderedPNGData())
+        let croppedBitmap = try #require(NSBitmapImageRep(data: croppedData))
+        #expect(croppedBitmap.pixelsWide < uncroppedBitmap.pixelsWide)
+        #expect(croppedBitmap.pixelsHigh < uncroppedBitmap.pixelsHigh)
+
+        canvas.undo()
+        #expect(canvas.cropRect == nil)
+        #expect(canvas.renderedPNGData() == uncropped)
+
+        canvas.redo()
+        #expect(canvas.cropRect == NSRect(x: 20, y: 15, width: 80, height: 60))
+        #expect(canvas.renderedPNGData() == croppedData)
+
+        canvas.resetCrop()
+        #expect(canvas.cropRect == nil)
+        #expect(canvas.renderedPNGData() == uncropped)
+    }
+
+    @Test("Duplicating an annotation offsets it, increments markers, and undoes cleanly")
+    func duplicateSelectionAndUndo() throws {
+        let canvas = makeCanvas()
+        canvas.tool = .marker
+        try click(canvas, at: NSPoint(x: 30, y: 30))
+        canvas.tool = .select
+        try click(canvas, at: NSPoint(x: 30, y: 30))
+        canvas.duplicateSelectedAnnotation()
+
+        #expect(canvas.currentAnnotations.count == 2)
+        if case let .marker(number, center, _) = try #require(canvas.selectedAnnotation) {
+            #expect(number == 2)
+            #expect(center == NSPoint(x: 46, y: 46))
+        } else {
+            Issue.record("Expected marker duplicate")
+        }
+
+        canvas.undo()
+        #expect(canvas.currentAnnotations.count == 1)
+    }
+
+    @Test("Dragging past canvas edge clamps coordinates instead of stalling")
+    func edgeClampedDrag() throws {
+        let canvas = makeCanvas()
+        canvas.tool = .rectangle
+        canvas.mouseDown(with: try mouse(canvas, .leftMouseDown, NSPoint(x: 20, y: 20)))
+        canvas.mouseDragged(with: try mouse(canvas, .leftMouseDragged, NSPoint(x: 500, y: 400)))
+        canvas.mouseUp(with: try mouse(canvas, .leftMouseUp, NSPoint(x: 500, y: 400)))
+
+        #expect(canvas.currentAnnotations.count == 1)
+        if case let .shape(_, start, end, _, _) = canvas.currentAnnotations[0] {
+            #expect(start == NSPoint(x: 20, y: 20))
+            #expect(end == NSPoint(x: 160, y: 120))
+        } else {
+            Issue.record("Expected clamped rectangle annotation")
+        }
+    }
+
+    @Test("Continuous style preview coalesces into one undo step on commit")
+    func stylePreviewUndoCoalescing() throws {
+        let canvas = makeCanvas()
+        canvas.tool = .rectangle
+        try drag(canvas, from: NSPoint(x: 20, y: 20), to: NSPoint(x: 100, y: 80))
+        let original = try #require(canvas.renderedPNGData())
+
+        canvas.tool = .select
+        try click(canvas, at: NSPoint(x: 50, y: 20))
+
+        canvas.previewSelectedStyle(color: .blue, width: 6, fontSize: 28)
+        canvas.previewSelectedStyle(color: .green, width: 10, fontSize: 28)
+        canvas.previewSelectedStyle(color: .purple, width: 14, fontSize: 28)
+        canvas.commitSelectedStyle(color: .purple, width: 14, fontSize: 28)
+
+        let updated = try #require(canvas.renderedPNGData())
+        #expect(updated != original)
+
+        // One undo must restore the exact pre-drag state rather than intermediate previews.
+        canvas.undo()
+        #expect(canvas.renderedPNGData() == original)
+    }
+
+    @Test("Toggling text background changes rendered output and supports undo")
+    func textBackgroundToggle() throws {
+        let canvas = makeCanvas()
+        canvas.tool = .text
+        try click(canvas, at: NSPoint(x: 20, y: 20))
+        let field = try #require(canvas.subviews.compactMap { $0 as? NSTextField }.first)
+        field.stringValue = "Tag"
+        canvas.tool = .select
+        try click(canvas, at: NSPoint(x: 28, y: 28))
+        let withBackground = try #require(canvas.renderedPNGData())
+
+        canvas.updateSelectedStyle(color: .systemRed, width: 4, fontSize: 28, textBackground: false)
+        #expect(canvas.selectedAnnotation?.textBackground == false)
+        let withoutBackground = try #require(canvas.renderedPNGData())
+        #expect(withoutBackground != withBackground)
+
+        canvas.undo()
+        #expect(canvas.renderedPNGData() == withBackground)
+    }
+
     private func makeCanvas() -> MarkupCanvasView {
         let image = NSImage(size: NSSize(width: 160, height: 120), flipped: true) { rect in
             NSColor.white.setFill()
